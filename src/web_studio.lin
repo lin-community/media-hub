@@ -1,0 +1,193 @@
+//! `loom-ui` Lin Cyan dual-theme SSR studio console and safe JSON API renderers.
+//! Pure safe Lin with zero OS/network dependencies (compiles on native, WASM, JS, mobile).
+
+import loom_ui
+import std.strings
+
+/// Mandatory HTTP response security headers applied to every web/API response.
+pub fun StudioSecurityHeaders() -> List[struct(String, String)] {
+	[
+		.("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'self'"),
+		.("X-Frame-Options", "DENY"),
+		.("X-Content-Type-Options", "nosniff"),
+		.("Referrer-Policy", "no-referrer"),
+		.("Cache-Control", "no-store"),
+	]
+}
+
+/// Renders the `loom-ui` Lin Cyan dual-theme Live Streaming + IoT Studio Dashboard HTML.
+/// All dynamic stream IDs, camera endpoints, and danmaku texts are escaped via `loom_ui` VNode text nodes.
+pub fun RenderStudioDashboardHtml(
+	registry: StreamRegistry,
+	danmaku: DanmakuHub,
+	cameras: Slice[RegisteredCamera],
+	summary: TelemetrySummary,
+	alarms: Slice[AlarmEvent],
+) -> String {
+	let css = loom_ui.GenerateDualThemeCss() + loom_ui.GenerateBaseStylesCss()
+	let metrics = List[loom_ui.VNode].New()
+	metrics.Push(loom_ui.MetricCard(loom_ui.MetricCardProps{
+		label: "Live Streams"
+		value: registry.StreamCount().ToString()
+		unit: "ch"
+		delta: "GOP Instant-Start"
+		trend: .Up
+		statusLabel: "LIVE"
+		statusTone: .Success
+	}))
+	metrics.Push(loom_ui.MetricCard(loom_ui.MetricCardProps{
+		label: "GB28181 / ONVIF Cameras"
+		value: cameras.Len().ToString()
+		unit: "cam"
+		delta: "XXE Protected"
+		trend: .Flat
+		statusLabel: "ONLINE"
+		statusTone: .Info
+	}))
+	metrics.Push(loom_ui.MetricCard(loom_ui.MetricCardProps{
+		label: "TSDB Points"
+		value: summary.totalPoints.ToString()
+		unit: "pts"
+		delta: "Last ${summary.lastValue}"
+		trend: .Up
+		statusLabel: "GORILLA"
+		statusTone: .Accent
+	}))
+	metrics.Push(loom_ui.MetricCard(loom_ui.MetricCardProps{
+		label: "IoT Alarms"
+		value: alarms.Len().ToString()
+		unit: "evt"
+		delta: "GOP Snapshot Linked"
+		trend: if alarms.Len() > 0 { .Down } else { .Flat }
+		statusLabel: if alarms.Len() > 0 { "ALERT" } else { "CLEAR" }
+		statusTone: if alarms.Len() > 0 { .Warning } else { .Success }
+	}))
+
+	// Stream list
+	let streamRows = List[loom_ui.VNode].New()
+	var si: I64 = 0
+	for si < registry.streams.Len() {
+		let s = registry.streams[si]
+		let rowChildren = List[loom_ui.VNode].New()
+		rowChildren.Push(loom_ui.Span("stream-id", s.id))
+		rowChildren.Push(loom_ui.Span("stream-stats", " frames=${s.totalFrames} gop=${s.gop.FrameCount()} subs=${s.SubscriberCount()}"))
+		rowChildren.Push(loom_ui.Link("/live/${s.id}.flv", "stream-link", " [HTTP-FLV]"))
+		rowChildren.Push(loom_ui.Link("/live/${s.id}.m3u8", "stream-link", " [LL-HLS]"))
+		rowChildren.Push(loom_ui.Link("/live/${s.id}.mjpg", "stream-link", " [MJPEG]"))
+		streamRows.Push(loom_ui.Div("stream-row", rowChildren))
+		si += 1
+	}
+
+	// Recent danmaku feed (VNode Txt auto-escapes HTML/XSS)
+	let dmRows = List[loom_ui.VNode].New()
+	let hist = danmaku.history
+	let startDm = if hist.Len() > 20 { hist.Len() - 20 } else { 0 }
+	var di = startDm
+	for di < hist.Len() {
+		let m = hist[di]
+		dmRows.Push(loom_ui.P("dm-item", "[${m.streamId}] ${m.user}: ${m.rawText}"))
+		di += 1
+	}
+
+	// Camera list
+	let camRows = List[loom_ui.VNode].New()
+	var ci: I64 = 0
+	for ci < cameras.Len() {
+		let c = cameras[ci]
+		camRows.Push(loom_ui.P("cam-item", "[${c.protocol}] ${c.id} -> ${c.endpoint} (stream=${c.linkedStreamId})"))
+		ci += 1
+	}
+
+	let bodyChildren = List[loom_ui.VNode].New()
+	bodyChildren.Push(loom_ui.El("h1", List[loom_ui.Attr].New(), [loom_ui.Txt("IoT Media Hub · Lin Cyan Studio")]))
+	bodyChildren.Push(loom_ui.Div("metrics-grid", metrics))
+	bodyChildren.Push(loom_ui.El("h2", List[loom_ui.Attr].New(), [loom_ui.Txt("Active Live Streams")]))
+	bodyChildren.Push(loom_ui.Div("streams-panel", streamRows))
+	bodyChildren.Push(loom_ui.El("h2", List[loom_ui.Attr].New(), [loom_ui.Txt("Registered Cameras")]))
+	bodyChildren.Push(loom_ui.Div("cameras-panel", camRows))
+	bodyChildren.Push(loom_ui.El("h2", List[loom_ui.Attr].New(), [loom_ui.Txt("Live Danmaku Feed")]))
+	bodyChildren.Push(loom_ui.Div("danmaku-panel", dmRows))
+
+	let styleNode = loom_ui.El("style", List[loom_ui.Attr].New(), [loom_ui.Txt(css)])
+	let titleNode = loom_ui.El("title", List[loom_ui.Attr].New(), [loom_ui.Txt("IoT Media Hub")])
+	let headNode = loom_ui.El("head", List[loom_ui.Attr].New(), [titleNode, styleNode])
+	let bodyNode = loom_ui.El("body", [loom_ui.DataAttr("theme", "dark")], bodyChildren)
+	let htmlNode = loom_ui.El("html", [loom_ui.NewAttr("lang", "en")], [headNode, bodyNode])
+
+	var sb = StringBuilder.WithCapacity(8192)
+	sb.Append("<!DOCTYPE html>")
+	loom_ui.RenderInto(htmlNode, var sb)
+	sb.Build()
+}
+
+/// Renders `/api/iot/telemetry` JSON response with strictly escaped strings.
+pub fun RenderTelemetryJson(
+	summary: TelemetrySummary,
+	cameras: Slice[RegisteredCamera],
+	alarms: Slice[AlarmEvent],
+) -> String {
+	var sb = StringBuilder.WithCapacity(512)
+	sb.Append(#"{"totalPoints":"#)
+	sb.AppendI64(summary.totalPoints)
+	sb.Append(#","lastValue":"#)
+	sb.AppendF64(summary.lastValue)
+	sb.Append(#","minValue":"#)
+	sb.AppendF64(summary.minValue)
+	sb.Append(#","maxValue":"#)
+	sb.AppendF64(summary.maxValue)
+	sb.Append(#","avgValue":"#)
+	sb.AppendF64(summary.avgValue)
+	sb.Append(#","cameraCount":"#)
+	sb.AppendI64(cameras.Len())
+	sb.Append(#","alarmCount":"#)
+	sb.AppendI64(alarms.Len())
+	sb.Append(#","alarms":["#)
+	var i: I64 = 0
+	for i < alarms.Len() {
+		if i > 0 {
+			sb.Append(",")
+		}
+		let a = alarms[i]
+		sb.Append(#"{"tsMs":"#)
+		sb.AppendI64(a.tsMs)
+		sb.Append(#","sensorId":""#)
+		EscapeJsonStringInto(var sb, a.sensorId)
+		sb.Append(#"","value":"#)
+		sb.AppendF64(a.value)
+		sb.Append(#","snapshotBytes":"#)
+		sb.AppendI64(a.snapshotBytes)
+		sb.Append("}")
+		i += 1
+	}
+	sb.Append("]}")
+	sb.Build()
+}
+
+/// Renders `/api/danmaku` JSON response with strictly escaped strings.
+pub fun RenderDanmakuJson(danmaku: DanmakuHub) -> String {
+	var sb = StringBuilder.WithCapacity(512)
+	sb.Append(#"{"count":"#)
+	sb.AppendI64(danmaku.history.Len())
+	sb.Append(#","rejectedFloodCount":"#)
+	sb.AppendI64(danmaku.rejectedFloodCount)
+	sb.Append(#","items":["#)
+	var i: I64 = 0
+	for i < danmaku.history.Len() {
+		if i > 0 {
+			sb.Append(",")
+		}
+		let m = danmaku.history[i]
+		sb.Append(#"{"id":"#)
+		sb.AppendU64(m.id)
+		sb.Append(#","streamId":""#)
+		EscapeJsonStringInto(var sb, m.streamId)
+		sb.Append(#"","user":""#)
+		EscapeJsonStringInto(var sb, m.user)
+		sb.Append(#"","text":""#)
+		EscapeJsonStringInto(var sb, m.safeHtmlText)
+		sb.Append("\"}")
+		i += 1
+	}
+	sb.Append("]}")
+	sb.Build()
+}

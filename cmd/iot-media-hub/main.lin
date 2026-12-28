@@ -1,0 +1,45 @@
+//! Standalone single-binary CLI for `iot-media-hub` launching concurrent HTTP (loom-ui +
+//! HTTP-FLV + LL-HLS + MJPEG + Danmaku + IoT Telemetry), RTMP 1.0, and RTSP 1.0 listeners.
+//!
+//! Usage:
+//!   iot-media-hub [--http-listen 127.0.0.1:18080] [--rtmp-listen 127.0.0.1:11935]
+//!                 [--rtsp-listen 127.0.0.1:18554]
+
+import iot_media_hub
+import std.os
+import std.time
+
+pub fun Main() -> I64 {
+	let args = os.Args()
+	var cfg = iot_media_hub.HubServerConfig.Default()
+
+	var i: I64 = 1
+	for i < args.Len() {
+		let a = args[i]
+		if a == "--http-listen" && i + 1 < args.Len() {
+			cfg.httpListenAddr = args[i + 1]
+			i += 2
+		} else if a == "--rtmp-listen" && i + 1 < args.Len() {
+			cfg.rtmpListenAddr = args[i + 1]
+			i += 2
+		} else if a == "--rtsp-listen" && i + 1 < args.Len() {
+			cfg.rtspListenAddr = args[i + 1]
+			i += 2
+		} else {
+			i += 1
+		}
+	}
+
+	let srv = match iot_media_hub.HubServer.Start(cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			Println("iot-media-hub start error: ${e.message}")
+			return 1
+		}
+	}
+	Println("IOT_MEDIA_HUB_READY http=${srv.httpAddr} rtmp=${srv.rtmpAddr} rtsp=${srv.rtspAddr}")
+	for true {
+		time.SleepMillis(1000)
+	}
+	0
+}

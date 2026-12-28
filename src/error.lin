@@ -1,0 +1,231 @@
+//! Structured error types and overflow-safe validation/escaping helpers for `iot-media-hub`.
+
+import std.strings
+
+/// Categorized error kinds for `iot-media-hub`.
+pub enum HubErrorKind {
+	InvalidConfig
+	InvalidStreamId
+	StreamNotFound
+	LimitExceeded
+	AuthFailed
+	ReplayDetected
+	RateLimited
+	CodecFailed
+	LinkFailed
+	IotFailed
+	InvalidPacket
+	XxeDetected
+	HeaderInjection
+	ServerError
+}
+
+def HubErrorKind: Eq, ToString {
+	pub fun Eq(self, other: HubErrorKind) -> Bool {
+		match self {
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+			.InvalidStreamId => match other {
+				.InvalidStreamId => true
+				_ => false
+			}
+			.StreamNotFound => match other {
+				.StreamNotFound => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.AuthFailed => match other {
+				.AuthFailed => true
+				_ => false
+			}
+			.ReplayDetected => match other {
+				.ReplayDetected => true
+				_ => false
+			}
+			.RateLimited => match other {
+				.RateLimited => true
+				_ => false
+			}
+			.CodecFailed => match other {
+				.CodecFailed => true
+				_ => false
+			}
+			.LinkFailed => match other {
+				.LinkFailed => true
+				_ => false
+			}
+			.IotFailed => match other {
+				.IotFailed => true
+				_ => false
+			}
+			.InvalidPacket => match other {
+				.InvalidPacket => true
+				_ => false
+			}
+			.XxeDetected => match other {
+				.XxeDetected => true
+				_ => false
+			}
+			.HeaderInjection => match other {
+				.HeaderInjection => true
+				_ => false
+			}
+			.ServerError => match other {
+				.ServerError => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "invalid_config"
+			.InvalidStreamId => "invalid_stream_id"
+			.StreamNotFound => "stream_not_found"
+			.LimitExceeded => "limit_exceeded"
+			.AuthFailed => "auth_failed"
+			.ReplayDetected => "replay_detected"
+			.RateLimited => "rate_limited"
+			.CodecFailed => "codec_failed"
+			.LinkFailed => "link_failed"
+			.IotFailed => "iot_failed"
+			.InvalidPacket => "invalid_packet"
+			.XxeDetected => "xxe_detected"
+			.HeaderInjection => "header_injection"
+			.ServerError => "server_error"
+		}
+	}
+}
+
+/// Structured error returned by `iot-media-hub` operations.
+pub struct HubError {
+	pub kind: HubErrorKind
+	pub message: String
+}
+
+def HubError: ToString {
+	pub fun ToString(self) -> String {
+		self.message
+	}
+}
+
+pub fun NewHubError(kind: HubErrorKind, message: String) -> HubError {
+	HubError{ kind: kind; message: message }
+}
+
+/// Overflow-safe subtraction bounds check.
+@Inline
+pub fun HasBytes(totalLen: I64, off: I64, need: I64) -> Bool {
+	if off < 0 || need < 0 || totalLen < off {
+		return false
+	}
+	totalLen - off >= need
+}
+
+/// Strictly validates a stream/camera identifier (`^[A-Za-z0-9_-]{1,64}$`),
+/// blocking path traversal, whitespace, and CRLF injection.
+pub fun ValidateStreamId(id: String) -> Unit ! HubError {
+	let b = id.Bytes()
+	if b.Len() < 1 || b.Len() > 64 {
+		return .Err(NewHubError(.InvalidStreamId, "iot-media-hub: stream id must be 1..64 ASCII chars"))
+	}
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		let ok = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') ||
+			c == b'-' || c == b'_'
+		if !ok {
+			return .Err(NewHubError(.InvalidStreamId, "iot-media-hub: illegal character in stream id"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Escapes a string safely for JSON output (escaping quotes, backslashes, and all control chars `< 0x20`).
+pub fun EscapeJsonStringInto(var sb: StringBuilder, s: String) {
+	let hex = "0123456789abcdef".Bytes()
+	let b = s.Bytes()
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c == b'"' {
+			sb.Append(#"\""#)
+		} else if c == b'\\' {
+			sb.Append(#"\\"#)
+		} else if c == 0x0Au8 {
+			sb.Append("\\n")
+		} else if c == 0x0Du8 {
+			sb.Append("\\r")
+		} else if c == 0x09u8 {
+			sb.Append("\\t")
+		} else if c < 0x20u8 {
+			sb.Append("\\u00")
+			sb.AppendByte(hex[(c >> 4u8) as I64])
+			sb.AppendByte(hex[(c & 0x0Fu8) as I64])
+		} else {
+			sb.AppendByte(c)
+		}
+		i += 1
+	}
+}
+
+/// Convenience JSON escaping wrapper.
+pub fun EscapeJsonString(s: String) -> String {
+	var sb = StringBuilder.WithCapacity(s.Bytes().Len() + 16)
+	EscapeJsonStringInto(var sb, s)
+	sb.Build()
+}
+
+/// Encodes raw bytes to lowercase hex ASCII.
+pub fun HubHexLower(data: Slice[U8]) -> String {
+	let hex = "0123456789abcdef".Bytes()
+	let out = List[U8].WithCapacity(data.Len() * 2)
+	var i: I64 = 0
+	for i < data.Len() {
+		let b = data[i]
+		out.Push(hex[(b >> 4u8) as I64])
+		out.Push(hex[(b & 0x0Fu8) as I64])
+		i += 1
+	}
+	String.FromBytes(out.AsSlice())
+}
+
+/// Deterministic 64-bit FNV-1a hash helper.
+pub fun HubFnv1a64(data: Slice[U8]) -> U64 {
+	var h: U64 = 14695981039346656037u64
+	var i: I64 = 0
+	for i < data.Len() {
+		h = (h ^ (data[i] as U64)) * 1099511628211u64
+		i += 1
+	}
+	h
+}
+
+/// Parses an unsigned decimal integer from `s`.
+pub fun ParseU64Dec(s: String) -> ?U64 {
+	let b = s.Bytes()
+	if b.Len() == 0 || b.Len() > 20 {
+		return .None
+	}
+	var acc: U64 = 0u64
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c < b'0' || c > b'9' {
+			return .None
+		}
+		let d = (c - b'0') as U64
+		if acc > (18446744073709551615u64 - d) / 10u64 {
+			return .None
+		}
+		acc = acc * 10u64 + d
+		i += 1
+	}
+	.Some(acc)
+}

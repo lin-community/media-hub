@@ -1,0 +1,22 @@
+[package]
+name = "iot-media-hub"
+version = "0.1.0"
+lin = ">=0.22.0"
+entry = "src"
+description = "Pure-Lin live streaming server (RTMP/RTSP/HTTP-FLV/LL-HLS/MJPEG), GOP instant-start fanout, 15%-loss FEC co-hosting, cross-platform player, and IoT Modbus/TSDB/GB28181/ONVIF hub."
+description_zh = "纯 Lin 直播推拉流中枢（RTMP/RTSP/HTTP-FLV/LL-HLS/MJPEG）、GOP 首帧秒开、15% 丢包 FEC 连麦、三端播放器与 IoT Modbus/TSDB/GB28181/ONVIF 融合平台。"
+license = "Apache-2.0"
+
+[[bin]]
+name = "iot-media-hub"
+entry = "cmd/iot-media-hub"
+
+[dependencies]
+"lin-community/rtsp" = ">=0.1.0"
+"lin-community/media-player" = ">=0.1.0"
+"lin-community/video" = ">=0.1.0"
+"lin-community/lin-link" = ">=0.1.0"
+"lin-community/modbus" = ">=0.1.2"
+"lin-community/tsdb-ring" = ">=0.1.4"
+"lin-community/loom-ui" = ">=0.1.0"
+"lin-community/gui-kit" = ">=0.1.0"

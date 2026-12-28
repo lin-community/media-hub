@@ -1,0 +1,156 @@
+@file:When(BuildTarget.IS_TEST)
+
+import lin_link
+import std.testing
+
+@Bench
+fun BenchGopInstantStartFanout(b: ^testing.Bench) {
+	let st = box (match LiveStream.New("bench_live") {
+		.Ok(s) => s
+		.Err(_) => panic "stream init failed"
+	})
+	let sps: Array[U8, 4] = [0x67u8, 0x42u8, 0x00u8, 0x1Eu8]
+	let pps: Array[U8, 4] = [0x68u8, 0xCEu8, 0x3Cu8, 0x80u8]
+	let idr = List[U8].WithCapacity(4096)
+	idr.Push(0x65u8)
+	var i: I64 = 1
+	for i < 4096 {
+		idr.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	_ = st.PublishH264Nalu(0u32, sps.AsSlice())
+	_ = st.PublishH264Nalu(0u32, pps.AsSlice())
+	_ = st.PublishH264Nalu(33u32, idr.AsSlice())
+	let dst = List[U8].WithCapacity(8192)
+	b.SetBytes(4096)
+	b.Iter { =>
+		let n = match st.BuildInstantStartFlvToList(dst) {
+			.Ok(v) => v
+			.Err(_) => panic "flv fanout failed"
+		}
+		b.Keep(n)
+	}
+}
+
+@Bench
+fun BenchFlvHlsSegmentMux(b: ^testing.Bench) {
+	let st = box (match LiveStream.New("hls_bench") {
+		.Ok(s) => s
+		.Err(_) => panic "stream init failed"
+	})
+	let idr = List[U8].WithCapacity(1024)
+	idr.Push(0x65u8)
+	var i: I64 = 1
+	for i < 1024 {
+		idr.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	let iSl = idr.AsSlice()
+	let ptsBox = box 0u32
+	b.SetBytes(1024)
+	b.Iter { =>
+		*ptsBox = *ptsBox + 33u32
+		_ = st.PublishH264Nalu(*ptsBox, iSl)
+		let m3u8 = st.RenderLlHlsPlaylist()
+		b.Keep(m3u8.Bytes().Len())
+	}
+}
+
+@Bench
+fun BenchCoHostFec15PctLink(b: ^testing.Bench) {
+	var hostSeed: Array[U8, 32] = Array.Zero()
+	var guestSeed: Array[U8, 32] = Array.Zero()
+	var si: I64 = 0
+	for si < 32 {
+		hostSeed[si] = (0x21 + si) as U8
+		guestSeed[si] = (0xB1 + si) as U8
+		si += 1
+	}
+	let link = box (match CoHostFecLink.NewPaired(hostSeed, guestSeed, "bench-salt".Bytes()) {
+		.Ok(l) => l
+		.Err(_) => panic "link init failed"
+	})
+	let frames = List[List[U8]].WithCapacity(10)
+	let views = List[Slice[U8]].WithCapacity(10)
+	var fi: I64 = 0
+	for fi < 10 {
+		let f = List[U8].WithCapacity(256)
+		var k: I64 = 0
+		for k < 256 {
+			f.Push((fi + k & 0xFF) as U8)
+			k += 1
+		}
+		frames.Push(f)
+		views.Push(f.AsSlice())
+		fi += 1
+	}
+	let chan = box lin_link.LossyChannelSim.New(0x12345u64, 150, 200, 0)
+	let vSl = views.AsSlice()
+	b.SetBytes(2560)
+	b.Iter { =>
+		let wire = match link.SealBatch(COHOST_STREAM_MEDIA, vSl) {
+			.Ok(w) => w
+			.Err(_) => panic "seal failed"
+		}
+		let deliv = chan.TransmitBatch(wire, 2)
+		let rec = match link.ReceiveBatch(COHOST_STREAM_MEDIA, deliv) {
+			.Ok(r) => r
+			.Err(_) => panic "recv failed"
+		}
+		b.Keep(rec.Len())
+	}
+}
+
+@Bench
+fun BenchPlayerSyncAndRender(b: ^testing.Bench) {
+	let lrc = "[00:00.00]Live\n[00:01.00]Synced\n"
+	let console = box (match DesktopPlayerConsole.New(128, 112, lrc) {
+		.Ok(c) => c
+		.Err(_) => panic "console init failed"
+	})
+	console.player.Play(0)
+	let rgba = MakeTestRgba(32, 32, 7u8)
+	let pkt = match EncodeRgbaToVp8Packet(32, 32, rgba.AsSlice(), 0) {
+		.Ok(p) => p
+		.Err(_) => panic "vp8 encode failed"
+	}
+	let wallBox = box 0
+	b.SetBytes(32 * 32 * 4)
+	b.Iter { =>
+		*wallBox = *wallBox + 33333
+		var p = pkt
+		p.ptsUs = *wallBox
+		let audio = List[F32].WithCapacity(32)
+		var ai: I64 = 0
+		for ai < 32 {
+			audio.Push(0.1 as F32)
+			ai += 1
+		}
+		let h = match console.StepPlaybackAndRender(*wallBox, p, audio, *wallBox, 60000) {
+			.Ok(v) => v
+			.Err(_) => panic "step failed"
+		}
+		b.Keep(h)
+	}
+}
+
+@Bench
+fun BenchIotModbusTsdbIngest(b: ^testing.Bench) {
+	let reg = StreamRegistry.New()
+	let gw = box (match IotGateway.New(90.0, "demo") {
+		.Ok(g) => g
+		.Err(_) => panic "gw init failed"
+	})
+	let frame = BuildModbusRtuHoldingResponse(1u8, 256u16)
+	let fSl = frame.AsSlice()
+	let tsBox = box 1000
+	b.SetBytes(fSl.Len())
+	b.Iter { =>
+		*tsBox = *tsBox + 100
+		let v = match gw.IngestModbusRtu(1u8, *tsBox, fSl, 0.1, reg) {
+			.Ok(x) => x
+			.Err(_) => panic "modbus ingest failed"
+		}
+		b.Keep(v)
+	}
+}

@@ -1,0 +1,311 @@
+//! Southbound Industrial IoT Gateway:
+//! - Modbus RTU CRC-16 register ingestion (`modbus.DecodeRtuRegs`)
+//! - Bounded MQTT-lite telemetry ingestion
+//! - `tsdb-ring` Gorilla XOR + Delta-of-Delta edge time-series storage & SIMD range aggregation
+//! - GB/T 28181 SIP-Lite & ONVIF WS-Discovery camera registration (XXE/CRLF safe)
+//! - Threshold alarm engine that automatically captures the linked camera's live `rtsp.GopCache` keyframe!
+
+import modbus
+import rtsp
+import std.strings
+import tsdb_ring
+
+/// Hard bounds for `IotGateway` camera registry and alarm history.
+pub const MAX_REGISTERED_CAMERAS: I64 = 128
+pub const MAX_ALARM_EVENTS: I64 = 256
+pub const MAX_MQTT_TELEMETRY_BYTES: I64 = 4096
+
+/// Registered IP/Security camera discovered via ONVIF WS-Discovery or GB/T 28181 SIP.
+pub struct RegisteredCamera {
+	pub id: String
+	pub protocol: String
+	pub endpoint: String
+	pub linkedStreamId: String
+}
+
+/// Sensor threshold alarm linked to an automatically captured GOP keyframe snapshot.
+pub struct AlarmEvent {
+	pub tsMs: I64
+	pub sensorId: String
+	pub value: F64
+	pub threshold: F64
+	pub linkedStreamId: String
+	pub snapshotBytes: I64
+	pub snapshotHash64: U64
+}
+
+/// Summary telemetry snapshot returned by `IotGateway` for web/API rendering.
+pub struct TelemetrySummary {
+	pub totalPoints: I64
+	pub lastValue: F64
+	pub minValue: F64
+	pub maxValue: F64
+	pub avgValue: F64
+	pub compressionRatio: F64
+	pub alarmCount: I64
+}
+
+/// Builds a valid Modbus RTU FC03 (Read Holding Registers) response frame with CRC-16
+/// carrying a single 16-bit unsigned register (`rawReg`, e.g. deci-Celsius `255` = `25.5 C`).
+pub fun BuildModbusRtuHoldingResponse(unitId: U8, rawReg: U16) -> List[U8] {
+	let frame = List[U8].WithCapacity(7)
+	frame.Push(unitId)
+	frame.Push(0x03u8) // FC03 Read Holding Registers
+	frame.Push(0x02u8) // byte count = 2 (1 register)
+	frame.Push(((rawReg >> 8u16) & 0xFFu16) as U8)
+	frame.Push((rawReg & 0xFFu16) as U8)
+	let crc = modbus.Crc16Modbus(frame.AsSlice())
+	frame.Push((crc & 0x00FFu16) as U8)
+	frame.Push(((crc >> 8u16) & 0x00FFu16) as U8)
+	frame
+}
+
+/// Bounded MQTT-lite PUBLISH packet (`0x30 | remLen(1..2B) | topicLen(2B BE) | topic | payload`).
+pub struct MqttLiteTelemetry {
+	pub topic: String
+	pub payload: String
+}
+
+/// Parses a bounded MQTT-lite PUBLISH frame (`<= 4 KiB`) with overflow-safe bounds checks.
+pub fun ParseMqttLitePublish(buf: Slice[U8]) -> MqttLiteTelemetry ! HubError {
+	let n = buf.Len()
+	if n > MAX_MQTT_TELEMETRY_BYTES {
+		return .Err(NewHubError(.LimitExceeded, "iot-media-hub: MQTT-lite telemetry exceeds 4 KiB"))
+	}
+	if !HasBytes(n, 0, 4) {
+		return .Err(NewHubError(.InvalidPacket, "iot-media-hub: truncated MQTT-lite packet"))
+	}
+	let pktType = (buf[0] >> 4u8) & 0x0Fu8
+	if pktType != 3u8 {
+		return .Err(NewHubError(.InvalidPacket, "iot-media-hub: expected MQTT PUBLISH (type 3)"))
+	}
+	// Decode 1-or-2 byte MQTT variable remaining length
+	var off: I64 = 1
+	var remLen: I64 = 0
+	var mult: I64 = 1
+	var steps: I64 = 0
+	for steps < 2 {
+		if !HasBytes(n, off, 1) {
+			return .Err(NewHubError(.InvalidPacket, "iot-media-hub: truncated MQTT remaining length"))
+		}
+		let eb = buf[off]
+		off += 1
+		remLen += (eb & 0x7Fu8) as I64 * mult
+		if (eb & 0x80u8) == 0u8 {
+			break
+		}
+		mult *= 128
+		steps += 1
+	}
+	if !HasBytes(n, off, remLen) || remLen < 2 {
+		return .Err(NewHubError(.InvalidPacket, "iot-media-hub: MQTT remaining length out of bounds"))
+	}
+	let topicLen = (((buf[off] as U16) << 8u16) | (buf[off + 1] as U16)) as I64
+	off += 2
+	if topicLen < 1 || topicLen > 128 || remLen - 2 < topicLen {
+		return .Err(NewHubError(.InvalidPacket, "iot-media-hub: invalid MQTT topic length"))
+	}
+	let topic = String.FromBytes(buf[off..off + topicLen])
+	if rtsp.HasCrlf(topic) {
+		return .Err(NewHubError(.HeaderInjection, "iot-media-hub: CRLF in MQTT topic"))
+	}
+	let payStart = off + topicLen
+	let payLen = remLen - 2 - topicLen
+	let payload = String.FromBytes(buf[payStart..payStart + payLen])
+	.Ok(MqttLiteTelemetry{ topic: topic; payload: payload })
+}
+
+/// Southbound Industrial IoT Gateway uniting `modbus`, `tsdb-ring`, GB28181/ONVIF camera discovery,
+/// and automated alarm-to-GOP-snapshot linkage.
+pub struct IotGateway {
+	pub ring: tsdb_ring.TsdbRing
+	pub alarmThreshold: F64
+	pub linkedStreamId: String
+	pub cameras: List[RegisteredCamera]
+	pub alarms: List[AlarmEvent]
+	pub lastValue: F64
+	pub lastTsMs: I64
+	pub ingestedCount: I64
+	scratchTs: List[I64]
+	scratchVals: List[F64]
+}
+
+def IotGateway {
+	pub fun New(alarmThreshold: F64, linkedStreamId: String) -> IotGateway ! HubError {
+		try ValidateStreamId(linkedStreamId)
+		let ring = match tsdb_ring.TsdbRing.New(16, 1024) {
+			.Ok(r) => r
+			.Err(e) => return .Err(NewHubError(.IotFailed, e.message))
+		}
+		.Ok(IotGateway{
+			ring: ring
+			alarmThreshold: alarmThreshold
+			linkedStreamId: linkedStreamId
+			cameras: List[RegisteredCamera].New()
+			alarms: List[AlarmEvent].New()
+			lastValue: 0.0
+			lastTsMs: 0
+			ingestedCount: 0
+			scratchTs: List[I64].WithCapacity(256)
+			scratchVals: List[F64].WithCapacity(256)
+		})
+	}
+
+	/// Registers an ONVIF camera from a WS-Discovery `ProbeMatches` XML envelope (strict XXE rejection).
+	pub fun RegisterOnvifProbeMatch(var self, xml: String, linkedStreamId: String) -> RegisteredCamera ! HubError {
+		try ValidateStreamId(linkedStreamId)
+		if self.cameras.Len() >= MAX_REGISTERED_CAMERAS {
+			return .Err(NewHubError(.LimitExceeded, "iot-media-hub: max registered cameras reached"))
+		}
+		let dev = match rtsp.ParseOnvifProbeMatch(xml) {
+			.Ok(d) => d
+			.Err(e) => {
+				if e.kind == .XxeDetected {
+					return .Err(NewHubError(.XxeDetected, e.message))
+				}
+				return .Err(NewHubError(.IotFailed, e.message))
+			}
+		}
+		let cam = RegisteredCamera{
+			id: dev.uuid
+			protocol: "ONVIF"
+			endpoint: dev.xaddr
+			linkedStreamId: linkedStreamId
+		}
+		self.cameras.Push(cam)
+		.Ok(cam)
+	}
+
+	/// Registers a GB/T 28181 camera from a SIP `REGISTER` or `INVITE` request (strict CRLF rejection).
+	pub fun RegisterGb28181Sip(var self, sipWire: Slice[U8], linkedStreamId: String) -> RegisteredCamera ! HubError {
+		try ValidateStreamId(linkedStreamId)
+		if self.cameras.Len() >= MAX_REGISTERED_CAMERAS {
+			return .Err(NewHubError(.LimitExceeded, "iot-media-hub: max registered cameras reached"))
+		}
+		let req = match rtsp.ParseSipRequest(sipWire) {
+			.Ok(r) => r
+			.Err(e) => {
+				if e.kind == .HeaderInjection {
+					return .Err(NewHubError(.HeaderInjection, e.message))
+				}
+				return .Err(NewHubError(.IotFailed, e.message))
+			}
+		}
+		let cam = RegisteredCamera{
+			id: req.callId
+			protocol: "GB28181"
+			endpoint: req.uri
+			linkedStreamId: linkedStreamId
+		}
+		self.cameras.Push(cam)
+		.Ok(cam)
+	}
+
+	/// Decodes a CRC-16 verified Modbus RTU FC03 response frame (scaling register 0 by `scale`, e.g. `0.1` for deci-C),
+	/// writes the point into `tsdb-ring`, and if `value > alarmThreshold` automatically triggers a linked
+	/// camera GOP keyframe snapshot from `registry`.
+	pub fun IngestModbusRtu(
+		var self,
+		unitId: U8,
+		tsMs: I64,
+		rtuFrame: Slice[U8],
+		scale: F64,
+		registry: StreamRegistry,
+	) -> F64 ! HubError {
+		let dec = match modbus.DecodeRtuRegs(rtuFrame, unitId, 0x03u8, modbus.ModbusLimits.Default()) {
+			.Ok(d) => d
+			.Err(kind) => return .Err(NewHubError(.IotFailed, "modbus decode failed: ${kind.ToString()}"))
+		}
+		if dec.count < 1 {
+			return .Err(NewHubError(.IotFailed, "modbus response contains 0 registers"))
+		}
+		let val = dec.values[0] as F64 * scale
+		// Fast path: avoid allocating sensorId String on normal non-alarm readings (0 allocs).
+		if val <= self.alarmThreshold {
+			_ = match self.ring.Push(tsMs, val) {
+				.Ok(_) => 0
+				.Err(e) => return .Err(NewHubError(.IotFailed, e.message))
+			}
+			self.lastValue = val
+			self.lastTsMs = tsMs
+			self.ingestedCount += 1
+			return .Ok(val)
+		}
+		_ = try self.IngestReading("modbus-u${unitId}", tsMs, val, registry)
+		.Ok(val)
+	}
+
+	/// Ingests a numeric sensor reading into `tsdb-ring` and triggers a GOP snapshot alarm if `value > alarmThreshold`.
+	pub fun IngestReading(
+		var self,
+		sensorId: String,
+		tsMs: I64,
+		value: F64,
+		registry: StreamRegistry,
+	) -> Bool ! HubError {
+		_ = match self.ring.Push(tsMs, value) {
+			.Ok(_) => 0
+			.Err(e) => return .Err(NewHubError(.IotFailed, e.message))
+		}
+		self.lastValue = value
+		self.lastTsMs = tsMs
+		self.ingestedCount += 1
+
+		if value > self.alarmThreshold {
+			var snapBytes: I64 = 0
+			var snapHash: U64 = 0u64
+			match registry.CaptureKeyFrameSnapshot(self.linkedStreamId) {
+				.Ok(kf) => {
+					snapBytes = kf.Len()
+					snapHash = HubFnv1a64(kf.AsSlice())
+				}
+				.Err(_) => {}
+			}
+			if self.alarms.Len() >= MAX_ALARM_EVENTS {
+				let shifted = List[AlarmEvent].WithCapacity(MAX_ALARM_EVENTS)
+				var i: I64 = 1
+				for i < self.alarms.Len() {
+					shifted.Push(self.alarms[i])
+					i += 1
+				}
+				self.alarms = shifted
+			}
+			self.alarms.Push(AlarmEvent{
+				tsMs: tsMs
+				sensorId: sensorId
+				value: value
+				threshold: self.alarmThreshold
+				linkedStreamId: self.linkedStreamId
+				snapshotBytes: snapBytes
+				snapshotHash64: snapHash
+			})
+			return .Ok(true)
+		}
+		.Ok(false)
+	}
+
+	/// Computes an aggregated telemetry summary directly from `tsdb-ring` over `[fromMs .. toMs]`.
+	pub fun Summarize(var self, fromMs: I64, toMs: I64) -> TelemetrySummary {
+		let st = self.ring.Stats()
+		match self.ring.AggregateRange(fromMs, toMs, var self.scratchTs, var self.scratchVals) {
+			.Some(agg) => TelemetrySummary{
+				totalPoints: st.points
+				lastValue: self.lastValue
+				minValue: agg.min
+				maxValue: agg.max
+				avgValue: agg.avg
+				compressionRatio: st.ratio
+				alarmCount: self.alarms.Len()
+			}
+			.None => TelemetrySummary{
+				totalPoints: st.points
+				lastValue: self.lastValue
+				minValue: 0.0
+				maxValue: 0.0
+				avgValue: 0.0
+				compressionRatio: st.ratio
+				alarmCount: self.alarms.Len()
+			}
+		}
+	}
+}

@@ -1,0 +1,289 @@
+//! Cross-layer DIP proof (`Spec 84 §2.3 #2`): pure-Lin `video` VP8 codec implementing
+//! `media_player.VideoCodec`, driving `media_player.MediaPlayer` (`<= 40ms` AudioMaster A/V sync,
+//! 3-band EQ, LRC lyrics) and `gui-kit` native desktop player rendering (`SoftwareSurface`).
+
+import gui_kit
+import media_player
+import std.strings
+import video
+
+// --- Cross-Layer DIP: `video` VP8 Implementing `media_player.VideoCodec` ---
+
+/// Pure-Lin VP8 video decoder implementing `media_player.VideoCodec` (`Spec 84 §2.3 #2`).
+pub struct Vp8VideoCodec {
+	limits: video.VideoLimits
+	pub decodedCount: I64
+}
+
+def Vp8VideoCodec {
+	pub fun New() -> Vp8VideoCodec {
+		Vp8VideoCodec{ limits: video.VideoLimits.Default(); decodedCount: 0 }
+	}
+}
+
+def Vp8VideoCodec: media_player.VideoCodec {
+	pub fun Name(self) -> String {
+		"lin-pure-vp8"
+	}
+
+	pub fun DecodeFrame(
+		var self,
+		pkt: media_player.EncodedPacket,
+	) -> ?media_player.VideoFrame ! media_player.MediaError {
+		try media_player.ValidatePacket(pkt)
+		let yuv = match video.DecodeVp8Keyframe(pkt.data.AsSlice(), self.limits) {
+			.Ok(f) => f
+			.Err(e) => return .Err(media_player.NewError(.DecodeError, "vp8 decode failed: ${e.message}"))
+		}
+		try media_player.ValidateFrameDims(yuv.width, yuv.height)
+		let yLen = yuv.y.Len()
+		let uLen = yuv.u.Len()
+		let vLen = yuv.v.Len()
+		let packed = List[U8].WithCapacity(yLen + uLen + vLen)
+		packed.AppendSlice(yuv.y.AsSlice())
+		packed.AppendSlice(yuv.u.AsSlice())
+		packed.AppendSlice(yuv.v.AsSlice())
+		self.decodedCount += 1
+		.Ok(.Some(media_player.VideoFrame{
+			width: yuv.width
+			height: yuv.height
+			ptsUs: pkt.ptsUs
+			format: .Yuv420p
+			data: packed
+		}))
+	}
+
+	pub fun Flush(var self) {
+		self.decodedCount = 0
+	}
+}
+
+/// Encodes an RGBA8888 test/live frame into a VP8 keyframe `media_player.EncodedPacket`.
+pub fun EncodeRgbaToVp8Packet(
+	width: I64,
+	height: I64,
+	rgba: Slice[U8],
+	ptsUs: I64,
+) -> media_player.EncodedPacket ! HubError {
+	let limits = video.VideoLimits.Default()
+	let yuv = match video.RgbaToYuv420p(rgba, width, height, .Bt601, limits) {
+		.Ok(f) => f
+		.Err(e) => return .Err(NewHubError(.CodecFailed, e.message))
+	}
+	let encoded = match video.EncodeVp8Keyframe(yuv, video.Vp8EncodeOptions.Default(), limits) {
+		.Ok(b) => b
+		.Err(e) => return .Err(NewHubError(.CodecFailed, e.message))
+	}
+	.Ok(media_player.EncodedPacket{
+		ptsUs: ptsUs
+		dtsUs: ptsUs
+		keyframe: true
+		data: encoded
+	})
+}
+
+/// Packs RGBA8888 byte slice into `gui_kit` packed `U32` pixel buffer without reallocating `dst`.
+pub fun PackRgbaBytesToU32Into(rgba: Slice[U8], dst: List[U32]) -> Unit ! HubError {
+	let n = rgba.Len()
+	if (n & 3) != 0 {
+		return .Err(NewHubError(.InvalidPacket, "iot-media-hub: RGBA buffer length not divisible by 4"))
+	}
+	dst.Clear()
+	var i: I64 = 0
+	for n - i >= 4 {
+		dst.Push(gui_kit.Rgba(rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]))
+		i += 4
+	}
+	.Ok(.())
+}
+
+// --- Native Desktop Player Console (`media-player` + `video` VP8 + `gui-kit`) ---
+
+/// End-to-end cross-platform player session uniting `media_player.MediaPlayer`, `Vp8VideoCodec`,
+/// 3-band EQ, LRC lyric synchronization, and `gui-kit` headless `SoftwareSurface` rendering.
+pub struct DesktopPlayerConsole {
+	pub player: media_player.MediaPlayer
+	pub codec: Vp8VideoCodec
+	pub eq: media_player.ThreeBandEq
+	pub lyrics: List[media_player.LrcLine]
+	pub surface: gui_kit.SoftwareSurface
+	pub theme: gui_kit.ThemeTokens
+	codecLabel: String
+	tracksScratch: List[gui_kit.TimelineTrack]
+	rgbaScratch: List[U8]
+	pixelScratch: List[U32]
+	pub currentLyric: String
+	pub lastVuPeak: F32
+	pub renderedFrames: I64
+}
+
+def DesktopPlayerConsole {
+	pub fun New(width: I64, height: I64, lrcText: String) -> DesktopPlayerConsole ! HubError {
+		let lyrics = if lrcText.Bytes().Len() > 0 {
+			match media_player.ParseLrc(lrcText) {
+				.Ok(ls) => ls
+				.Err(e) => return .Err(NewHubError(.CodecFailed, e.message))
+			}
+		} else {
+			List[media_player.LrcLine].New()
+		}
+		let theme = gui_kit.DefaultThemeTokens(.Dark)
+		let tracks = List[gui_kit.TimelineTrack].WithCapacity(2)
+		tracks.Push(gui_kit.TimelineTrack{
+			label: "Video"
+			startMs: 0
+			endMs: 1000
+			color: theme.accent
+		})
+		tracks.Push(gui_kit.TimelineTrack{
+			label: "Audio"
+			startMs: 0
+			endMs: 1000
+			color: theme.success
+		})
+		.Ok(DesktopPlayerConsole{
+			player: media_player.MediaPlayer.New(.AudioMaster)
+			codec: Vp8VideoCodec.New()
+			eq: media_player.ThreeBandEq.New(48000, 3.0, 0.5, 2.0)
+			lyrics: lyrics
+			surface: gui_kit.SoftwareSurface.New(width, height)
+			theme: theme
+			codecLabel: "Codec: lin-pure-vp8"
+			tracksScratch: tracks
+			rgbaScratch: List[U8].WithCapacity(width * height * 4)
+			pixelScratch: List[U32].WithCapacity(width * height)
+			currentLyric: ""
+			lastVuPeak: 0.0 as F32
+			renderedFrames: 0
+		})
+	}
+
+	/// Steps audio DSP (gain + 3-band EQ + VU), decodes incoming VP8 video packet via `Vp8VideoCodec` DIP,
+	/// advances audio-master A/V sync (`<= 40ms`), resolves active LRC lyric, and renders the desktop
+	/// player UI (`DockLayout` + `ToolBar` + `CanvasViewport` `BlitRgba` + `TimelineScrubber` + `StatusBar`).
+	pub fun StepPlaybackAndRender(
+		var self,
+		wallUs: I64,
+		videoPkt: media_player.EncodedPacket,
+		audioSamples: List[F32],
+		audioPtsUs: I64,
+		durationMs: I64,
+	) -> U64 ! HubError {
+		// 1) Process audio through gain + 3-band EQ + VU meter and push to AudioMaster clock
+		let sl = audioSamples.AsSlice()
+		media_player.ApplyGainBalanceInPlace(sl, 2, 0.9 as F32, 0.0 as F32, false)
+		self.eq.ProcessInPlace(sl)
+		let vu = media_player.ComputeVuLevel(sl)
+		self.lastVuPeak = vu.peak
+		let chunk = media_player.AudioChunk{
+			sampleRate: 48000
+			channels: 2
+			ptsUs: audioPtsUs
+			samples: audioSamples
+		}
+		_ = match self.player.PushAudioChunk(chunk, wallUs) {
+			.Ok(_) => 0
+			.Err(e) => return .Err(NewHubError(.CodecFailed, e.message))
+		}
+		_ = self.player.PopAudioChunk()
+
+		// 2) Decode VP8 packet through `media_player.VideoCodec` DIP trait
+		_ = match self.player.PushVideoPacket[Vp8VideoCodec](videoPkt, var self.codec) {
+			.Ok(_) => 0
+			.Err(e) => return .Err(NewHubError(.CodecFailed, e.message))
+		}
+
+		// 3) Advance A/V synchronizer and resolve synchronized LRC lyric
+		let maybeFrame = self.player.TickVideo(wallUs)
+		let curPtsUs = self.player.sync.clock.CurrentPtsUs(wallUs)
+		let lrcIdx = media_player.LyricAtPtsUs(self.lyrics.AsSlice(), curPtsUs)
+		if lrcIdx >= 0 && lrcIdx < self.lyrics.Len() {
+			self.currentLyric = self.lyrics[lrcIdx].text
+		}
+
+		// 4) Render complete desktop studio player onto `gui_kit.SoftwareSurface`
+		let bounds = gui_kit.NewRect(0, 0, self.surface.Width(), self.surface.Height())
+		let dock = gui_kit.ComputeDockLayout(bounds, gui_kit.DockConfig{
+			topH: 28
+			bottomH: 72
+			leftW: 0
+			rightW: 0
+			showTop: true
+			showBottom: true
+			showLeft: false
+			showRight: false
+		})
+		self.surface.Clear(self.theme.bg)
+		gui_kit.DrawToolBar[gui_kit.SoftwareSurface](
+			var self.surface,
+			dock.top,
+			"IoT Media Hub · Live Player",
+			self.theme,
+		)
+
+		match maybeFrame {
+			.Some(vf) => {
+				let ySize = vf.width * vf.height
+				let uvSize = vf.width / 2 * (vf.height / 2)
+				let rgbaBytes = ySize * 4
+				if self.rgbaScratch.Len() != rgbaBytes {
+					self.rgbaScratch.Clear()
+					var zi: I64 = 0
+					for zi < rgbaBytes {
+						self.rgbaScratch.Push(0u8)
+						zi += 1
+					}
+				}
+				let raw = vf.data.AsSlice()
+				_ = match media_player.Yuv420ToRgba8888Into(
+					raw[0..ySize],
+					raw[ySize..ySize + uvSize],
+					raw[ySize + uvSize..ySize + uvSize * 2],
+					vf.width,
+					vf.height,
+					.Bt601,
+					self.rgbaScratch.AsSlice(),
+				) {
+					.Ok(_) => 0
+					.Err(e) => return .Err(NewHubError(.CodecFailed, e.message))
+				}
+				try PackRgbaBytesToU32Into(self.rgbaScratch.AsSlice(), self.pixelScratch)
+				gui_kit.DrawCanvasViewport[gui_kit.SoftwareSurface](
+					var self.surface,
+					dock.center,
+					vf.width,
+					vf.height,
+					self.pixelScratch.AsSlice(),
+					self.theme,
+				)
+				self.renderedFrames += 1
+			}
+			.None => {
+				self.surface.FillRect(dock.center, self.theme.surface)
+			}
+		}
+
+		// Timeline scrubber + StatusBar inside bottom dock area (reusing tracksScratch)
+		let tlRect = gui_kit.NewRect(dock.bottom.x, dock.bottom.y, dock.bottom.w, 46)
+		let sbRect = gui_kit.NewRect(dock.bottom.x, dock.bottom.y + 46, dock.bottom.w, 26)
+		var tr0 = self.tracksScratch[0]
+		tr0.endMs = durationMs
+		self.tracksScratch[0] = tr0
+		var tr1 = self.tracksScratch[1]
+		tr1.endMs = durationMs
+		self.tracksScratch[1] = tr1
+		gui_kit.DrawTimelineScrubber[gui_kit.SoftwareSurface](
+			var self.surface,
+			tlRect,
+			durationMs,
+			curPtsUs / 1000,
+			1.0,
+			self.tracksScratch.AsSlice(),
+			self.theme,
+		)
+		let rightInfo = "Drift ${self.player.sync.maxAbsDriftUs}us | ${self.currentLyric}"
+		gui_kit.DrawStatusBar[gui_kit.SoftwareSurface](var self.surface, sbRect, self.codecLabel, rightInfo, self.theme)
+
+		.Ok(self.surface.FramebufferHash64())
+	}
+}

@@ -1,0 +1,811 @@
+//! Concurrent multi-protocol live server (`HTTP + RTMP 1.0 + RTSP 1.0`) isolated behind
+//! `@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)` so pure core compiles cleanly
+//! on `wasm32-wasi`, `js-none`, Android, iOS, and OpenHarmony.
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import rtsp
+import std.net
+import std.strings
+import std.sync
+import std.time
+
+/// Hard bounds on inbound HTTP/RTMP/RTSP frames per connection.
+const MAX_HTTP_REQ_BYTES: I64 = 65536
+const MAX_RTMP_INGEST_BYTES: I64 = 524288
+const MAX_RTSP_CONN_REQS: I64 = 64
+
+/// Configuration for `HubServer`.
+pub struct HubServerConfig {
+	pub httpListenAddr: String
+	pub rtmpListenAddr: String
+	pub rtspListenAddr: String
+	pub rtspUser: String
+	pub rtspPass: String
+	pub rtspSecret: String
+	pub alarmThreshold: F64
+	pub danmakuBurst: I64
+	pub danmakuRefillMs: I64
+}
+
+def HubServerConfig {
+	pub fun Default() -> HubServerConfig {
+		HubServerConfig{
+			httpListenAddr: "127.0.0.1:18080"
+			rtmpListenAddr: "127.0.0.1:11935"
+			rtspListenAddr: "127.0.0.1:18554"
+			rtspUser: "admin"
+			rtspPass: "hubpass"
+			rtspSecret: "iot-media-hub-rtsp-secret-key!"
+			alarmThreshold: 50.0
+			danmakuBurst: 3
+			danmakuRefillMs: 10000
+		}
+	}
+}
+
+/// Shared lock-guarded state accessed concurrently by HTTP, RTMP, and RTSP listeners.
+pub struct HubState {
+	pub registry: StreamRegistry
+	pub danmaku: DanmakuHub
+	pub iot: IotGateway
+	pub rtspAuth: rtsp.DigestAuthenticator
+	pub rtspUser: String
+	pub rtspPass: String
+	pub nextTsMs: I64
+}
+
+/// Running multi-protocol server handle exposing actual bound addresses (supports `:0` ephemeral ports).
+pub struct HubServer {
+	pub httpAddr: String
+	pub rtmpAddr: String
+	pub rtspAddr: String
+	httpListener: net.TcpListener
+	rtmpListener: net.TcpListener
+	rtspListener: net.TcpListener
+	stopped: ^atomic.Bool
+	state: ^sync.RwLock[HubState]
+}
+
+fun BindTcpAddr(addrStr: String) -> net.TcpListener ! HubError {
+	let sa = match net.SocketAddr.Parse(addrStr) {
+		.Some(a) => a
+		.None => return .Err(NewHubError(.InvalidConfig, "invalid listen address: ${addrStr}"))
+	}
+	match net.TcpListener.Listen(sa) {
+		.Ok(l) => .Ok(l)
+		.Err(e) => .Err(NewHubError(.ServerError, "tcp listen failed on ${addrStr}: ${e.ToString()}"))
+	}
+}
+
+def HubServer {
+	/// Starts real concurrent TCP listeners for HTTP (`loom-ui` + HTTP-FLV + LL-HLS + MJPEG + APIs),
+	/// RTMP 1.0 (handshake + AMF0 publish -> live GOP cache), and RTSP 1.0 (with Digest `nc` anti-replay).
+	pub fun Start(cfg: HubServerConfig) -> HubServer ! HubError {
+		var reg = StreamRegistry.New()
+		let sps: Array[U8, 4] = [0x67u8, 0x42u8, 0x00u8, 0x1Eu8]
+		let pps: Array[U8, 4] = [0x68u8, 0xCEu8, 0x3Cu8, 0x80u8]
+		let idr: Array[U8, 16] = [
+			0x65u8, 0x88u8, 0x84u8, 0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8,
+			0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8,
+		]
+		try reg.PublishNalu("demo", 0u32, sps.AsSlice())
+		try reg.PublishNalu("demo", 0u32, pps.AsSlice())
+		try reg.PublishNalu("demo", 33u32, idr.AsSlice())
+
+		var iot = try IotGateway.New(cfg.alarmThreshold, "demo")
+		let initModbus = BuildModbusRtuHoldingResponse(1u8, 245u16) // 24.5 C
+		_ = try iot.IngestModbusRtu(1u8, 1000, initModbus.AsSlice(), 0.1, reg)
+
+		let state = box sync.RwLock[HubState].New(HubState{
+			registry: reg
+			danmaku: DanmakuHub.New(cfg.danmakuBurst, cfg.danmakuRefillMs)
+			iot: iot
+			rtspAuth: rtsp.DigestAuthenticator.New("iot-media-hub", cfg.rtspSecret.Bytes())
+			rtspUser: cfg.rtspUser
+			rtspPass: cfg.rtspPass
+			nextTsMs: 2000
+		})
+		let stopped = box atomic.Bool.New(false)
+
+		var httpL = try BindTcpAddr(cfg.httpListenAddr)
+		var rtmpL = match BindTcpAddr(cfg.rtmpListenAddr) {
+			.Ok(l) => l
+			.Err(e) => {
+				httpL.Close()
+				return .Err(e)
+			}
+		}
+		let rtspL = match BindTcpAddr(cfg.rtspListenAddr) {
+			.Ok(l) => l
+			.Err(e) => {
+				httpL.Close()
+				rtmpL.Close()
+				return .Err(e)
+			}
+		}
+
+		let httpAddr = match httpL.LocalAddr() {
+			.Ok(a) => a.ToString()
+			.Err(_) => cfg.httpListenAddr
+		}
+		let rtmpAddr = match rtmpL.LocalAddr() {
+			.Ok(a) => a.ToString()
+			.Err(_) => cfg.rtmpListenAddr
+		}
+		let rtspAddr = match rtspL.LocalAddr() {
+			.Ok(a) => a.ToString()
+			.Err(_) => cfg.rtspListenAddr
+		}
+
+		let srv = HubServer{
+			httpAddr: httpAddr
+			rtmpAddr: rtmpAddr
+			rtspAddr: rtspAddr
+			httpListener: httpL
+			rtmpListener: rtmpL
+			rtspListener: rtspL
+			stopped: stopped
+			state: state
+		}
+
+		let hl = srv.httpListener
+		let hState = srv.state
+		let hStop = srv.stopped
+		_ = spawn { AcceptHttpLoop(hl, hState, hStop) }
+
+		let rl = srv.rtmpListener
+		let rState = srv.state
+		let rStop = srv.stopped
+		_ = spawn { AcceptRtmpLoop(rl, rState, rStop) }
+
+		let sl = srv.rtspListener
+		let sState = srv.state
+		let sStop = srv.stopped
+		_ = spawn { AcceptRtspLoop(sl, sState, sStop) }
+
+		.Ok(srv)
+	}
+
+	pub fun Stop(var self) {
+		self.stopped.Store(true)
+		self.httpListener.Close()
+		self.rtmpListener.Close()
+		self.rtspListener.Close()
+		_ = self.state.WithWrite((st: ^HubState) => {
+			st.rtspAuth.Close()
+			0
+		})
+	}
+}
+
+fun WriteAllTcp(var conn: net.TcpStream, data: Slice[U8]) -> Bool {
+	var off: I64 = 0
+	let n = data.Len()
+	for off < n {
+		match conn.Write(data[off..n]) {
+			.Ok(w) => {
+				if w <= 0 {
+					return false
+				}
+				off += w
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun ReadExactTcp(var conn: net.TcpStream, need: I64, dst: List[U8]) -> Bool {
+	dst.Clear()
+	for dst.Len() < need {
+		let rem = need - dst.Len()
+		let want = if rem > 4096 { 4096 } else { rem }
+		match conn.Read(dst, want) {
+			.Ok(n) => {
+				if n <= 0 {
+					return false
+				}
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+// --- HTTP Listener (`loom-ui`, HTTP-FLV, LL-HLS, MJPEG, Danmaku, IoT Telemetry) ---
+
+fun AcceptHttpLoop(listener: net.TcpListener, state: ^sync.RwLock[HubState], stopped: ^atomic.Bool) {
+	for !stopped.Load() {
+		match listener.Accept() {
+			.Ok(conn) => {
+				let st = state
+				_ = spawn { HandleHttpConn(conn, st) }
+			}
+			.Err(_) => {
+				if stopped.Load() {
+					break
+				}
+				time.SleepMillis(5)
+			}
+		}
+	}
+}
+
+fun FindCrlf2(buf: Slice[U8]) -> I64 {
+	var i: I64 = 0
+	let n = buf.Len()
+	for n - i >= 4 {
+		if buf[i] == 0x0Du8 && buf[i + 1] == 0x0Au8 && buf[i + 2] == 0x0Du8 && buf[i + 3] == 0x0Au8 {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun WriteHttpResponse(
+	var conn: net.TcpStream,
+	status: String,
+	contentType: String,
+	body: Slice[U8],
+	extraHeader: String,
+) {
+	let sb = StringBuilder.WithCapacity(512)
+	sb.Append("HTTP/1.1 ")
+	sb.Append(status)
+	sb.Append("\r\nContent-Type: ")
+	sb.Append(contentType)
+	sb.Append("\r\nContent-Length: ")
+	sb.AppendI64(body.Len())
+	sb.Append("\r\nConnection: close\r\n")
+	let secHdrs = StudioSecurityHeaders()
+	var i: I64 = 0
+	for i < secHdrs.Len() {
+		sb.Append(secHdrs[i].0)
+		sb.Append(": ")
+		sb.Append(secHdrs[i].1)
+		sb.Append("\r\n")
+		i += 1
+	}
+	if extraHeader.Bytes().Len() > 0 {
+		sb.Append(extraHeader)
+		sb.Append("\r\n")
+	}
+	sb.Append("\r\n")
+	let hdrStr = sb.Build()
+	_ = WriteAllTcp(var conn, hdrStr.Bytes())
+	if body.Len() > 0 {
+		_ = WriteAllTcp(var conn, body)
+	}
+}
+
+fun ParseFormParam(body: String, key: String) -> String {
+	let parts = body.Split("&")
+	var i: I64 = 0
+	for i < parts.Len() {
+		let kv = parts[i]
+		match kv.IndexOf("=") {
+			.Some(eq) => {
+				let kb = kv.Bytes()
+				let k = String.FromBytes(kb[0..eq])
+				if k == key {
+					return String.FromBytes(kb[eq + 1..kb.Len()])
+				}
+			}
+			.None => {}
+		}
+		i += 1
+	}
+	""
+}
+
+fun HandleHttpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
+	var conn = connIn
+	defer conn.Close()
+	let reqBuf = List[U8].WithCapacity(4096)
+	var hdrEnd: I64 = -1
+	var contentLen: I64 = 0
+	for reqBuf.Len() < MAX_HTTP_REQ_BYTES {
+		match conn.Read(reqBuf, 2048) {
+			.Ok(n) => {
+				if n <= 0 {
+					break
+				}
+				if hdrEnd < 0 {
+					hdrEnd = FindCrlf2(reqBuf.AsSlice())
+					if hdrEnd >= 0 {
+						let hdrText = String.FromBytes(reqBuf.AsSlice()[0..hdrEnd])
+						let lines = hdrText.Split("\r\n")
+						var li: I64 = 1
+						for li < lines.Len() {
+							let low = lines[li].ToAsciiLower()
+							let isCl = match low.IndexOf("content-length:") {
+								.Some(idx) => idx == 0
+								.None => false
+							}
+							if isCl {
+								let v = String.FromBytes(lines[li].Bytes()[15..lines[li].Bytes().Len()])
+									.Trim()
+								match ParseU64Dec(v) {
+									.Some(cl) => if cl <= 32768u64 {
+										contentLen = cl as I64
+									}
+									.None => {}
+								}
+							}
+							li += 1
+						}
+					}
+				}
+				if hdrEnd >= 0 && reqBuf.Len() - (hdrEnd + 4) >= contentLen {
+					break
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	if hdrEnd < 0 {
+		WriteHttpResponse(var conn, "400 Bad Request", "text/plain", "bad request".Bytes(), "")
+		return
+	}
+
+	let hdrText = String.FromBytes(reqBuf.AsSlice()[0..hdrEnd])
+	let lines = hdrText.Split("\r\n")
+	if lines.Len() == 0 {
+		WriteHttpResponse(var conn, "400 Bad Request", "text/plain", "empty request".Bytes(), "")
+		return
+	}
+	let reqToks = lines[0].Split(" ")
+	if reqToks.Len() < 2 {
+		WriteHttpResponse(var conn, "400 Bad Request", "text/plain", "malformed request line".Bytes(), "")
+		return
+	}
+	let method = reqToks[0]
+	let fullPath = reqToks[1]
+	let path = match fullPath.IndexOf("?") {
+		.Some(q) => String.FromBytes(fullPath.Bytes()[0..q])
+		.None => fullPath
+	}
+	let bodyOff = hdrEnd + 4
+	let bodyAvail = reqBuf.Len() - bodyOff
+	let takeBody = if contentLen < bodyAvail {
+		contentLen
+	} else {
+		bodyAvail
+	}
+	let bodyStr = if takeBody > 0 {
+		String.FromBytes(reqBuf.AsSlice()[bodyOff..bodyOff + takeBody])
+	} else {
+		""
+	}
+
+	if path == "/healthz" {
+		WriteHttpResponse(var conn, "200 OK", "application/json", #"{"status":"ok"}"#.Bytes(), "")
+		return
+	}
+
+	if path == "/" {
+		let html = state.WithWrite((st: ^HubState) => {
+			let sum = st.iot.Summarize(0, 9223372036854775807)
+			RenderStudioDashboardHtml(st.registry, st.danmaku, st.iot.cameras.AsSlice(), sum, st.iot.alarms.AsSlice())
+		})
+		WriteHttpResponse(var conn, "200 OK", "text/html; charset=utf-8", html.Bytes(), "")
+		return
+	}
+
+	let isLivePath = match path.IndexOf("/live/") {
+		.Some(idx) => idx == 0
+		.None => false
+	}
+	if isLivePath {
+		let rest = String.FromBytes(path.Bytes()[6..path.Bytes().Len()])
+		let rb = rest.Bytes()
+		if rb.Len() > 4 && String.FromBytes(rb[rb.Len() - 4..rb.Len()]) == ".flv" {
+			let sid = String.FromBytes(rb[0..rb.Len() - 4])
+			let maybeFlv = state.WithRead[?List[U8]]((st: ^HubState) => {
+				let idx = st.registry.FindIndex(sid)
+				if idx < 0 {
+					return Option[List[U8]].None
+				}
+				match st.registry.streams[idx].BuildInstantStartFlv() {
+					.Ok(b) => Option[List[U8]].Some(b)
+					.Err(_) => Option[List[U8]].None
+				}
+			})
+			match maybeFlv {
+				.Some(flvOut) => WriteHttpResponse(var conn, "200 OK", "video/x-flv", flvOut.AsSlice(), "")
+				.None => WriteHttpResponse(var conn, "404 Not Found", "text/plain", "stream not found".Bytes(), "")
+			}
+			return
+		}
+		if rb.Len() > 5 && String.FromBytes(rb[rb.Len() - 5..rb.Len()]) == ".m3u8" {
+			let sid = String.FromBytes(rb[0..rb.Len() - 5])
+			let maybeM3u8 = state.WithRead[?String]((st: ^HubState) => {
+				let idx = st.registry.FindIndex(sid)
+				if idx < 0 {
+					return Option[String].None
+				}
+				Option[String].Some(st.registry.streams[idx].RenderLlHlsPlaylist())
+			})
+			match maybeM3u8 {
+				.Some(m3u8) => WriteHttpResponse(var conn, "200 OK", "application/vnd.apple.mpegurl", m3u8.Bytes(), "")
+				.None => WriteHttpResponse(var conn, "404 Not Found", "text/plain", "stream not found".Bytes(), "")
+			}
+			return
+		}
+		if rb.Len() > 5 && String.FromBytes(rb[rb.Len() - 5..rb.Len()]) == ".mjpg" {
+			let sid = String.FromBytes(rb[0..rb.Len() - 5])
+			let boundary = "linmjpegframe"
+			let maybeMjpg = state.WithRead[?List[U8]]((st: ^HubState) => {
+				let idx = st.registry.FindIndex(sid)
+				if idx < 0 {
+					return Option[List[U8]].None
+				}
+				Option[List[U8]].Some(st.registry.streams[idx].BuildMjpegChunk(boundary))
+			})
+			match maybeMjpg {
+				.Some(mjpgOut) => WriteHttpResponse(
+					var conn,
+					"200 OK",
+					"multipart/x-mixed-replace; boundary=${boundary}",
+					mjpgOut.AsSlice(),
+					"",
+				)
+				.None => WriteHttpResponse(var conn, "404 Not Found", "text/plain", "stream not found".Bytes(), "")
+			}
+			return
+		}
+	}
+
+	if path == "/api/danmaku" {
+		if method == "POST" {
+			let sid = ParseFormParam(bodyStr, "stream")
+			let user = ParseFormParam(bodyStr, "user")
+			let text = ParseFormParam(bodyStr, "text")
+			let effSid = if sid.Bytes().Len() > 0 { sid } else { "demo" }
+			let effUser = if user.Bytes().Len() > 0 { user } else { "anon" }
+			let effText = if text.Bytes().Len() > 0 {
+				text
+			} else {
+				"hello"
+			}
+			let resPair = state.WithWrite((st: ^HubState) => {
+				st.nextTsMs += 10
+				match st.danmaku.Post(effSid, effUser, effText, st.nextTsMs) {
+					.Ok(_) => .("200 OK", RenderDanmakuJson(st.danmaku))
+					.Err(e) => if e.kind == .RateLimited {
+						.("429 Too Many Requests", #"{"error":"rate_limited"}"#)
+					} else {
+						.("400 Bad Request", #"{"error":"invalid_danmaku"}"#)
+					}
+				}
+			})
+			WriteHttpResponse(var conn, resPair.0, "application/json", resPair.1.Bytes(), "")
+			return
+		}
+		let json = state.WithRead((st: ^HubState) => RenderDanmakuJson(st.danmaku))
+		WriteHttpResponse(var conn, "200 OK", "application/json", json.Bytes(), "")
+		return
+	}
+
+	if path == "/api/iot/telemetry" {
+		if method == "POST" {
+			let regStr = ParseFormParam(bodyStr, "reg")
+			let regVal = match ParseU64Dec(regStr) {
+				.Some(v) => if v <= 65535u64 { v as U16 } else { 250u16 }
+				.None => 250u16
+			}
+			let json = state.WithWrite((st: ^HubState) => {
+				st.nextTsMs += 1000
+				let modbusFrame = BuildModbusRtuHoldingResponse(1u8, regVal)
+				_ = st.iot.IngestModbusRtu(1u8, st.nextTsMs, modbusFrame.AsSlice(), 0.1, st.registry)
+				let sum = st.iot.Summarize(0, 9223372036854775807)
+				RenderTelemetryJson(sum, st.iot.cameras.AsSlice(), st.iot.alarms.AsSlice())
+			})
+			WriteHttpResponse(var conn, "200 OK", "application/json", json.Bytes(), "")
+			return
+		}
+		let json = state.WithWrite((st: ^HubState) => {
+			let sum = st.iot.Summarize(0, 9223372036854775807)
+			RenderTelemetryJson(sum, st.iot.cameras.AsSlice(), st.iot.alarms.AsSlice())
+		})
+		WriteHttpResponse(var conn, "200 OK", "application/json", json.Bytes(), "")
+		return
+	}
+
+	WriteHttpResponse(var conn, "404 Not Found", "text/plain", "not found".Bytes(), "")
+}
+
+// --- Real TCP RTMP 1.0 Ingest Listener (Handshake + AMF0 Publish -> Live GOP Cache) ---
+
+fun AcceptRtmpLoop(listener: net.TcpListener, state: ^sync.RwLock[HubState], stopped: ^atomic.Bool) {
+	for !stopped.Load() {
+		match listener.Accept() {
+			.Ok(conn) => {
+				let st = state
+				_ = spawn { HandleRtmpConn(conn, st) }
+			}
+			.Err(_) => {
+				if stopped.Load() {
+					break
+				}
+				time.SleepMillis(5)
+			}
+		}
+	}
+}
+
+fun SendRtmpResultCmd(var conn: net.TcpStream, txId: F64, code: String) {
+	let body = List[U8].New()
+	_ = rtsp.EncodeAmf0(.StringVal("_result"), body)
+	_ = rtsp.EncodeAmf0(.Number(txId), body)
+	_ = rtsp.EncodeAmf0(.Null, body)
+	let info = List[rtsp.Amf0Prop].New()
+	info.Push(rtsp.Amf0Prop{ key: "code"; value: .StringVal(code) })
+	_ = rtsp.EncodeAmf0(.Object(info), body)
+	match rtsp.MuxRtmpMessage(3u32, 0u32, rtsp.RTMP_MSG_CMD_AMF0, 0u32, body.AsSlice(), 4096) {
+		.Ok(wire) => _ = WriteAllTcp(var conn, wire.AsSlice())
+		.Err(_) => {}
+	}
+}
+
+fun HandleRtmpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
+	var conn = connIn
+	defer conn.Close()
+	var hs = rtsp.RtmpServerHandshake.New()
+	let c0c1 = List[U8].WithCapacity(1 + rtsp.RTMP_HANDSHAKE_LEN)
+	if !ReadExactTcp(var conn, 1 + rtsp.RTMP_HANDSHAKE_LEN, c0c1) {
+		return
+	}
+	let s0s1s2 = match hs.ProcessC0C1(c0c1.AsSlice(), 0u32, 0x2026u32) {
+		.Ok(b) => b
+		.Err(_) => return
+	}
+	if !WriteAllTcp(var conn, s0s1s2.AsSlice()) {
+		return
+	}
+	let c2 = List[U8].WithCapacity(rtsp.RTMP_HANDSHAKE_LEN)
+	if !ReadExactTcp(var conn, rtsp.RTMP_HANDSHAKE_LEN, c2) {
+		return
+	}
+	match hs.ProcessC2(c2.AsSlice()) {
+		.Ok(_) => {}
+		.Err(_) => return
+	}
+
+	var demux = rtsp.RtmpChunkDemuxer.New()
+	let rxBuf = List[U8].WithCapacity(8192)
+	var streamKey = "demo"
+	let msgs = List[rtsp.RtmpMessage].New()
+
+	for rxBuf.Len() < MAX_RTMP_INGEST_BYTES {
+		match conn.Read(rxBuf, 4096) {
+			.Ok(n) => {
+				if n <= 0 {
+					break
+				}
+				msgs.Clear()
+				let consumed = match demux.FeedInto(rxBuf.AsSlice(), msgs) {
+					.Ok(c) => c
+					.Err(_) => break
+				}
+				if consumed > 0 {
+					let rem = rxBuf.Len() - consumed
+					if rem > 0 {
+						let rest = List[U8].WithCapacity(rem)
+						rest.AppendSlice(rxBuf.AsSlice()[consumed..rxBuf.Len()])
+						rxBuf.Clear()
+						rxBuf.AppendSlice(rest.AsSlice())
+					} else {
+						rxBuf.Clear()
+					}
+				}
+				var mi: I64 = 0
+				for mi < msgs.Len() {
+					let m = msgs[mi]
+					if m.msgType == rtsp.RTMP_MSG_CMD_AMF0 {
+						match rtsp.DecodeAmf0(m.payload.AsSlice(), 0) {
+							.Ok(rCmd) => {
+								match rCmd.value {
+									.StringVal(cmdName) => {
+										var txId = 1.0
+										match rtsp.DecodeAmf0(m.payload.AsSlice(), rCmd.nextOffset) {
+											.Ok(rTx) => {
+												match rTx.value {
+													.Number(v) => txId = v
+													_ => {}
+												}
+												if cmdName == "connect" {
+													SendRtmpResultCmd(var conn, txId, "NetConnection.Connect.Success")
+												} else if cmdName == "createStream" {
+													let respBody = List[U8].New()
+													_ = rtsp.EncodeAmf0(.StringVal("_result"), respBody)
+													_ = rtsp.EncodeAmf0(.Number(txId), respBody)
+													_ = rtsp.EncodeAmf0(.Null, respBody)
+													_ = rtsp.EncodeAmf0(.Number(1.0), respBody)
+													match rtsp.MuxRtmpMessage(
+														3u32,
+														0u32,
+														rtsp.RTMP_MSG_CMD_AMF0,
+														0u32,
+														respBody.AsSlice(),
+														demux.chunkSize,
+													) {
+														.Ok(w) => _ = WriteAllTcp(var conn, w.AsSlice())
+														.Err(_) => {}
+													}
+												} else if cmdName == "publish" {
+													match rtsp.DecodeAmf0(m.payload.AsSlice(), rTx.nextOffset) {
+														.Ok(rObj) => {
+															match rtsp.DecodeAmf0(m.payload.AsSlice(), rObj.nextOffset) {
+																.Ok(rKey) => {
+																	match rKey.value {
+																		.StringVal(sk) => {
+																			match ValidateStreamId(sk) {
+																				.Ok(_) => streamKey = sk
+																				.Err(_) => {}
+																			}
+																		}
+																		_ => {}
+																	}
+																}
+																.Err(_) => {}
+															}
+														}
+														.Err(_) => {}
+													}
+													SendRtmpResultCmd(var conn, 0.0, "NetStream.Publish.Start")
+												}
+											}
+											.Err(_) => {}
+										}
+									}
+									_ => {}
+								}
+							}
+							.Err(_) => {}
+						}
+					} else if m.msgType == rtsp.RTMP_MSG_VIDEO && m.payload.Len() > 0 {
+						let sk = streamKey
+						let ts = m.timestamp
+						let pay = m.payload
+						_ = state.WithWrite((st: ^HubState) => {
+							let pSl = pay.AsSlice()
+							// Unwrap standard RTMP/FLV AVC NALU header `[0x17/0x27, 0x01, cts(3B), nalu...]` if present.
+							if pSl.Len() >= 6 && (pSl[0] == 0x17u8 || pSl[0] == 0x27u8) && pSl[1] == 0x01u8 {
+								_ = st.registry.PublishNalu(sk, ts, pSl[5..pSl.Len()])
+							} else {
+								_ = st.registry.PublishNalu(sk, ts, pSl)
+							}
+							0
+						})
+					}
+					mi += 1
+				}
+			}
+			.Err(_) => break
+		}
+	}
+}
+
+// --- Real TCP RTSP 1.0 Listener (OPTIONS/DESCRIBE/SETUP/PLAY/TEARDOWN + Digest Anti-Replay) ---
+
+fun AcceptRtspLoop(listener: net.TcpListener, state: ^sync.RwLock[HubState], stopped: ^atomic.Bool) {
+	for !stopped.Load() {
+		match listener.Accept() {
+			.Ok(conn) => {
+				let st = state
+				_ = spawn { HandleRtspConn(conn, st) }
+			}
+			.Err(_) => {
+				if stopped.Load() {
+					break
+				}
+				time.SleepMillis(5)
+			}
+		}
+	}
+}
+
+fun HandleRtspConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
+	var conn = connIn
+	defer conn.Close()
+	let sdp = state.WithRead((st: ^HubState) => {
+		let idx = st.registry.FindIndex("demo")
+		if idx >= 0 {
+			st.registry.streams[idx].BuildRtspSdp()
+		} else {
+			""
+		}
+	})
+	var sess = rtsp.RtspServerSession.New("HUBSESS001", sdp)
+	let buf = List[U8].WithCapacity(4096)
+
+	var reqCount: I64 = 0
+	for reqCount < MAX_RTSP_CONN_REQS {
+		match conn.Read(buf, 2048) {
+			.Ok(n) => {
+				if n <= 0 {
+					break
+				}
+				if buf.Len() > rtsp.MAX_RTSP_HEADER_BYTES * 2 {
+					break
+				}
+				for true {
+					match rtsp.ParseRtspRequest(buf.AsSlice()) {
+						.Ok(req) => {
+							reqCount += 1
+							let consumed = req.consumedBytes
+							let rem = buf.Len() - consumed
+							if rem > 0 {
+								let rest = List[U8].WithCapacity(rem)
+								rest.AppendSlice(buf.AsSlice()[consumed..buf.Len()])
+								buf.Clear()
+								buf.AppendSlice(rest.AsSlice())
+							} else {
+								buf.Clear()
+							}
+
+							let needsAuth = req.method == .Describe || req.method == .Setup || req.method == .Play
+							let authRespOpt: ?rtsp.RtspResponse = if needsAuth {
+								state.WithWrite[?rtsp.RtspResponse]((st: ^HubState) => {
+									if req.authorization.Bytes().Len() == 0 {
+										let ch = st.rtspAuth.IssueChallenge(.Sha256)
+										var unauth = rtsp.RtspResponse.New(401u16, "Unauthorized", req.cseq)
+										_ = unauth.AddHeader("WWW-Authenticate", ch)
+										return Option[rtsp.RtspResponse].Some(unauth)
+									}
+									match st.rtspAuth.VerifyAuthorization(
+										req.authorization,
+										st.rtspUser,
+										st.rtspPass,
+										req.method.ToString(),
+										req.uri,
+									) {
+										.Ok(_) => Option[rtsp.RtspResponse].None
+										.Err(e) => {
+											let ch = st.rtspAuth.IssueChallenge(.Sha256)
+											var unauth = rtsp.RtspResponse.New(401u16, "Unauthorized", req.cseq)
+											_ = unauth.AddHeader("WWW-Authenticate", ch)
+											_ = unauth.AddHeader("X-Auth-Error", e.kind.ToString())
+											Option[rtsp.RtspResponse].Some(unauth)
+										}
+									}
+								})
+							} else {
+								.None
+							}
+
+							let resp = match authRespOpt {
+								.Some(r) => r
+								.None => match sess.HandleRequest(req) {
+									.Ok(r) => r
+									.Err(_) => rtsp.RtspResponse.New(455u16, "Method Not Valid in This State", req.cseq)
+								}
+							}
+							match rtsp.FormatRtspResponse(resp) {
+								.Ok(wire) => {
+									if !WriteAllTcp(var conn, wire.Bytes()) {
+										return
+									}
+								}
+								.Err(_) => return
+							}
+							if sess.state == .Closed {
+								return
+							}
+						}
+						.Err(e) => {
+							if e.kind == .TruncatedPacket {
+								break
+							}
+							return
+						}
+					}
+				}
+			}
+			.Err(_) => break
+		}
+	}
+}
