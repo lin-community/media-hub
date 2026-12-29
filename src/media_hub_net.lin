@@ -1,9 +1,11 @@
 //! Network-enabled root facade exports for `media-hub` (`HAS_NET && HAS_THREADS`).
+//!
+//! WORKAROUND(lin): `Lin 0.22.0-rc.1` rejects `pub import media_hub.*` with `SEM031` for
+//! hyphenated package names (`media-hub` vs `media_hub`); using `0.22.0-rc.1` unified
+//! zero-wrapper `pub alias` preserves canonical identity erasure with zero wrapper functions.
 
 @file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 
-import std.net
-import webrtc
 import media_hub.ingest
 import media_hub.iot
 import media_hub.server
@@ -16,7 +18,7 @@ pub alias Gb28181BridgeConfig = ingest.Gb28181BridgeConfig
 pub alias Gb28181TcpHubBridge = ingest.Gb28181TcpHubBridge
 
 // --- iot (network) ---
-pub const MAX_MQTT_CONTROL_LOG: I64 = iot.MAX_MQTT_CONTROL_LOG
+pub alias MAX_MQTT_CONTROL_LOG = iot.MAX_MQTT_CONTROL_LOG
 pub alias MqttControlCommand = iot.MqttControlCommand
 pub alias IotMqttConfig = iot.IotMqttConfig
 pub alias IotMqttHub = iot.IotMqttHub
@@ -26,14 +28,8 @@ pub alias HubServerConfig = server.HubServerConfig
 pub alias HubState = server.HubState
 pub alias HubServer = server.HubServer
 pub alias HubWebRtcUdpGateway = server.HubWebRtcUdpGateway
-
-pub fun SocketAddrToStunAddr(sa: net.SocketAddr) -> webrtc.StunAddr {
-	server.SocketAddrToStunAddr(sa)
-}
-
-pub fun StunAddrToSocketAddr(sa: webrtc.StunAddr) -> net.SocketAddr {
-	server.StunAddrToSocketAddr(sa)
-}
+pub alias SocketAddrToStunAddr = server.SocketAddrToStunAddr
+pub alias StunAddrToSocketAddr = server.StunAddrToSocketAddr
 
 // --- tls ---
 pub alias HubTlsConfig = hub_tls.HubTlsConfig

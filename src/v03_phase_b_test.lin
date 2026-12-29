@@ -7,6 +7,7 @@
 
 import gb28181
 import std.net
+import std.os
 import std.strings
 import std.testing
 import std.time
@@ -1025,4 +1026,16 @@ fun TestV03ZeroCdnStudioConsoleCspNonceSvgIconsChartAndXss(t: ^testing.Test) {
 		emptyAlarms.AsSlice(),
 	)
 	t.Assert(!injectedHtml.Contains("<script>alert(1)</script>"), "malicious CSP nonce must be rejected/replaced")
+}
+
+@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+@Test
+pub fun TestV03ShutdownSignalSubscriptionSanity(t: ^testing.Test) {
+	match os.ShutdownSignal() {
+		.Ok(sub0) => {
+			var sub = sub0
+			sub.Close()
+		}
+		.Err(e) => t.Fail("os.ShutdownSignal failed on native target: " + e.ToString())
+	}
 }

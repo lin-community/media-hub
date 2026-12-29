@@ -9,6 +9,11 @@
 //! - `media_hub.server`: concurrent HTTP/WHIP/WHEP/RTMP/RTSP & WebRTC UDP gateway (`HAS_NET && HAS_THREADS`)
 //! - `media_hub.ingest`: UDP RTP/RTCP receiver and `gb28181` SIP/SM3/Catalog/INVITE & MPEG-PS/RTP bridge
 //! - `media_hub.tls`: native TLS 1.3 (+mTLS) HTTPS and RTMPS listeners (`HAS_NET && HAS_THREADS`)
+//!
+//! WORKAROUND(lin): `Lin 0.22.0-rc.1` rejects `pub import media_hub.*` with `SEM031` because
+//! `package.name = "media-hub"` contains a hyphen while import paths use `media_hub`; using
+//! `0.22.0-rc.1` unified zero-wrapper `pub alias` (same `AliasMeta` canonical identity erasure)
+//! for types, constants, and functions eliminates all wrapper functions cleanly.
 
 import media_hub.core as hub_core
 import media_hub.ingest
@@ -16,61 +21,35 @@ import media_hub.iot
 import media_hub.media
 import media_hub.web
 import media_hub.webrtc as hub_webrtc
-import player
-import rtsp
 
 // --- core ---
 pub alias HubErrorKind = hub_core.HubErrorKind
 pub alias HubError = hub_core.HubError
-
-pub fun NewHubError(kind: HubErrorKind, message: String) -> HubError {
-	hub_core.NewHubError(kind, message)
-}
-
-pub fun HasBytes(totalLen: I64, off: I64, need: I64) -> Bool {
-	hub_core.HasBytes(totalLen, off, need)
-}
-
-pub fun ValidateStreamId(id: String) -> Unit ! HubError {
-	hub_core.ValidateStreamId(id)
-}
-
-pub fun EscapeJsonStringInto(var sb: StringBuilder, s: String) {
-	hub_core.EscapeJsonStringInto(var sb, s)
-}
-
-pub fun EscapeJsonString(s: String) -> String {
-	hub_core.EscapeJsonString(s)
-}
-
-pub fun HubHexLower(data: Slice[U8]) -> String {
-	hub_core.HubHexLower(data)
-}
-
-pub fun HubFnv1a64(data: Slice[U8]) -> U64 {
-	hub_core.HubFnv1a64(data)
-}
-
-pub fun ParseU64Dec(s: String) -> ?U64 {
-	hub_core.ParseU64Dec(s)
-}
+pub alias NewHubError = hub_core.NewHubError
+pub alias HasBytes = hub_core.HasBytes
+pub alias ValidateStreamId = hub_core.ValidateStreamId
+pub alias EscapeJsonStringInto = hub_core.EscapeJsonStringInto
+pub alias EscapeJsonString = hub_core.EscapeJsonString
+pub alias HubHexLower = hub_core.HubHexLower
+pub alias HubFnv1a64 = hub_core.HubFnv1a64
+pub alias ParseU64Dec = hub_core.ParseU64Dec
 
 // --- media ---
-pub const TS_PACKET_SIZE: I64 = media.TS_PACKET_SIZE
-pub const TS_SYNC_BYTE: U8 = media.TS_SYNC_BYTE
-pub const TS_PID_PAT: U16 = media.TS_PID_PAT
-pub const TS_PID_PMT: U16 = media.TS_PID_PMT
-pub const TS_PID_H264_VIDEO: U16 = media.TS_PID_H264_VIDEO
-pub const TS_PID_AAC_AUDIO: U16 = media.TS_PID_AAC_AUDIO
-pub const TS_STREAM_TYPE_H264: U8 = media.TS_STREAM_TYPE_H264
-pub const TS_STREAM_TYPE_AAC: U8 = media.TS_STREAM_TYPE_AAC
-pub const MAX_TS_SEGMENT_BYTES: I64 = media.MAX_TS_SEGMENT_BYTES
+pub alias TS_PACKET_SIZE = media.TS_PACKET_SIZE
+pub alias TS_SYNC_BYTE = media.TS_SYNC_BYTE
+pub alias TS_PID_PAT = media.TS_PID_PAT
+pub alias TS_PID_PMT = media.TS_PID_PMT
+pub alias TS_PID_H264_VIDEO = media.TS_PID_H264_VIDEO
+pub alias TS_PID_AAC_AUDIO = media.TS_PID_AAC_AUDIO
+pub alias TS_STREAM_TYPE_H264 = media.TS_STREAM_TYPE_H264
+pub alias TS_STREAM_TYPE_AAC = media.TS_STREAM_TYPE_AAC
+pub alias MAX_TS_SEGMENT_BYTES = media.MAX_TS_SEGMENT_BYTES
 
-pub const MAX_STREAMS: I64 = media.MAX_STREAMS
-pub const MAX_SUBSCRIBERS_PER_STREAM: I64 = media.MAX_SUBSCRIBERS_PER_STREAM
-pub const MAX_SUB_QUEUE_FRAMES: I64 = media.MAX_SUB_QUEUE_FRAMES
-pub const MAX_HLS_SEGMENTS: I64 = media.MAX_HLS_SEGMENTS
-pub const MAX_USED_TOKEN_NONCES: I64 = media.MAX_USED_TOKEN_NONCES
+pub alias MAX_STREAMS = media.MAX_STREAMS
+pub alias MAX_SUBSCRIBERS_PER_STREAM = media.MAX_SUBSCRIBERS_PER_STREAM
+pub alias MAX_SUB_QUEUE_FRAMES = media.MAX_SUB_QUEUE_FRAMES
+pub alias MAX_HLS_SEGMENTS = media.MAX_HLS_SEGMENTS
+pub alias MAX_USED_TOKEN_NONCES = media.MAX_USED_TOKEN_NONCES
 
 pub alias MpegTsMuxer = media.MpegTsMuxer
 pub alias PublishTokenAuth = media.PublishTokenAuth
@@ -83,31 +62,17 @@ pub alias StreamRegistry = media.StreamRegistry
 pub alias Vp8VideoCodec = media.Vp8VideoCodec
 pub alias DesktopPlayerConsole = media.DesktopPlayerConsole
 
-pub fun Crc32Mpeg2(data: Slice[U8]) -> U32 {
-	media.Crc32Mpeg2(data)
-}
-
-pub fun ValidateTsSegmentFileName(fileName: String) -> ?I64 {
-	media.ValidateTsSegmentFileName(fileName)
-}
-
-pub fun MuxGopToMpegTsSegment(sps: Slice[U8], pps: Slice[U8], frames: Slice[rtsp.GopFrame]) -> List[U8] ! HubError {
-	media.MuxGopToMpegTsSegment(sps, pps, frames)
-}
-
-pub fun EncodeRgbaToVp8Packet(width: I64, height: I64, rgba: Slice[U8], ptsUs: I64) -> player.EncodedPacket ! HubError {
-	media.EncodeRgbaToVp8Packet(width, height, rgba, ptsUs)
-}
-
-pub fun PackRgbaBytesToU32Into(rgba: Slice[U8], dst: List[U32]) -> Unit ! HubError {
-	media.PackRgbaBytesToU32Into(rgba, dst)
-}
+pub alias Crc32Mpeg2 = media.Crc32Mpeg2
+pub alias ValidateTsSegmentFileName = media.ValidateTsSegmentFileName
+pub alias MuxGopToMpegTsSegment = media.MuxGopToMpegTsSegment
+pub alias EncodeRgbaToVp8Packet = media.EncodeRgbaToVp8Packet
+pub alias PackRgbaBytesToU32Into = media.PackRgbaBytesToU32Into
 
 // --- ingest ---
-pub const MAX_UDP_RTP_PACKET_BYTES: I64 = ingest.MAX_UDP_RTP_PACKET_BYTES
-pub const MAX_RTP_REORDER_WINDOW: I64 = ingest.MAX_RTP_REORDER_WINDOW
-pub const MAX_MPEG_PS_BYTES: I64 = ingest.MAX_MPEG_PS_BYTES
-pub const MAX_MPEG_PS_PACKETS: I64 = ingest.MAX_MPEG_PS_PACKETS
+pub alias MAX_UDP_RTP_PACKET_BYTES = ingest.MAX_UDP_RTP_PACKET_BYTES
+pub alias MAX_RTP_REORDER_WINDOW = ingest.MAX_RTP_REORDER_WINDOW
+pub alias MAX_MPEG_PS_BYTES = ingest.MAX_MPEG_PS_BYTES
+pub alias MAX_MPEG_PS_PACKETS = ingest.MAX_MPEG_PS_PACKETS
 
 pub alias RtpSessionStats = ingest.RtpSessionStats
 pub alias RtpReceiverSession = ingest.RtpReceiverSession
@@ -119,31 +84,20 @@ pub alias GbSipSession = ingest.GbSipSession
 pub alias GbSipResponse = ingest.GbSipResponse
 pub alias Gb28181SipServer = ingest.Gb28181SipServer
 
-pub fun SplitAnnexBNalus(data: Slice[U8]) -> List[List[U8]] {
-	ingest.SplitAnnexBNalus(data)
-}
-
-pub fun DemuxMpegPs(psBuf: Slice[U8]) -> List[DemuxedPsFrame] ! HubError {
-	ingest.DemuxMpegPs(psBuf)
-}
-
-pub fun IngestMpegPsToStream(psBuf: Slice[U8], streamId: String, var registry: StreamRegistry) -> I64 ! HubError {
-	ingest.IngestMpegPsToStream(psBuf, streamId, var registry)
-}
-
-pub fun BuildMpegPsVideoPack(ptsMs: U32, annexB: Slice[U8]) -> List[U8] {
-	ingest.BuildMpegPsVideoPack(ptsMs, annexB)
-}
+pub alias SplitAnnexBNalus = ingest.SplitAnnexBNalus
+pub alias DemuxMpegPs = ingest.DemuxMpegPs
+pub alias IngestMpegPsToStream = ingest.IngestMpegPsToStream
+pub alias BuildMpegPsVideoPack = ingest.BuildMpegPsVideoPack
 
 // --- iot ---
-pub const MAX_REGISTERED_CAMERAS: I64 = iot.MAX_REGISTERED_CAMERAS
-pub const MAX_ALARM_EVENTS: I64 = iot.MAX_ALARM_EVENTS
-pub const MAX_MQTT_TELEMETRY_BYTES: I64 = iot.MAX_MQTT_TELEMETRY_BYTES
-pub const COHOST_STREAM_MEDIA: U16 = iot.COHOST_STREAM_MEDIA
-pub const COHOST_STREAM_CONTROL: U16 = iot.COHOST_STREAM_CONTROL
-pub const MAX_TRACKED_DANMAKU_USERS: I64 = iot.MAX_TRACKED_DANMAKU_USERS
-pub const MAX_DANMAKU_HISTORY: I64 = iot.MAX_DANMAKU_HISTORY
-pub const MAX_DANMAKU_TEXT_BYTES: I64 = iot.MAX_DANMAKU_TEXT_BYTES
+pub alias MAX_REGISTERED_CAMERAS = iot.MAX_REGISTERED_CAMERAS
+pub alias MAX_ALARM_EVENTS = iot.MAX_ALARM_EVENTS
+pub alias MAX_MQTT_TELEMETRY_BYTES = iot.MAX_MQTT_TELEMETRY_BYTES
+pub alias COHOST_STREAM_MEDIA = iot.COHOST_STREAM_MEDIA
+pub alias COHOST_STREAM_CONTROL = iot.COHOST_STREAM_CONTROL
+pub alias MAX_TRACKED_DANMAKU_USERS = iot.MAX_TRACKED_DANMAKU_USERS
+pub alias MAX_DANMAKU_HISTORY = iot.MAX_DANMAKU_HISTORY
+pub alias MAX_DANMAKU_TEXT_BYTES = iot.MAX_DANMAKU_TEXT_BYTES
 
 pub alias RegisteredCamera = iot.RegisteredCamera
 pub alias AlarmEvent = iot.AlarmEvent
@@ -154,13 +108,8 @@ pub alias CoHostFecLink = iot.CoHostFecLink
 pub alias DanmakuMsg = iot.DanmakuMsg
 pub alias DanmakuHub = iot.DanmakuHub
 
-pub fun BuildModbusRtuHoldingResponse(unitId: U8, rawReg: U16) -> List[U8] {
-	iot.BuildModbusRtuHoldingResponse(unitId, rawReg)
-}
-
-pub fun ParseMqttLitePublish(buf: Slice[U8]) -> MqttLiteTelemetry ! HubError {
-	iot.ParseMqttLitePublish(buf)
-}
+pub alias BuildModbusRtuHoldingResponse = iot.BuildModbusRtuHoldingResponse
+pub alias ParseMqttLitePublish = iot.ParseMqttLitePublish
 
 // --- webrtc ---
 pub alias WebRtcHubConfig = hub_webrtc.WebRtcHubConfig
@@ -169,71 +118,15 @@ pub alias WebRtcPacketOutcome = hub_webrtc.WebRtcPacketOutcome
 pub alias WebRtcHubAdapter = hub_webrtc.WebRtcHubAdapter
 
 // --- web ---
-pub fun GenerateStudioCspNonce() -> String {
-	web.GenerateStudioCspNonce()
-}
-
-pub fun BuildStudioCspHeader(nonce: String) -> String {
-	web.BuildStudioCspHeader(nonce)
-}
-
-pub fun StudioSecurityHeaders() -> List[struct(String, String)] {
-	web.StudioSecurityHeaders()
-}
-
-pub fun StudioSecurityHeadersWithNonce(nonce: String) -> List[struct(String, String)] {
-	web.StudioSecurityHeadersWithNonce(nonce)
-}
-
-pub fun SanitizeStudioSvg(rawSvg: String) -> String {
-	web.SanitizeStudioSvg(rawSvg)
-}
-
-pub fun RenderStudioIconSvg(name: String, size: I64, color: String) -> String {
-	web.RenderStudioIconSvg(name, size, color)
-}
-
-pub fun RenderStreamTelemetryChartSvg(registry: StreamRegistry) -> String {
-	web.RenderStreamTelemetryChartSvg(registry)
-}
-
-pub fun RenderIotTelemetryChartSvg(
-	summary: TelemetrySummary,
-	cameras: Slice[RegisteredCamera],
-	alarms: Slice[AlarmEvent],
-) -> String {
-	web.RenderIotTelemetryChartSvg(summary, cameras, alarms)
-}
-
-pub fun RenderStudioDashboardHtmlWithNonce(
-	nonce: String,
-	registry: StreamRegistry,
-	danmaku: DanmakuHub,
-	cameras: Slice[RegisteredCamera],
-	summary: TelemetrySummary,
-	alarms: Slice[AlarmEvent],
-) -> String {
-	web.RenderStudioDashboardHtmlWithNonce(nonce, registry, danmaku, cameras, summary, alarms)
-}
-
-pub fun RenderStudioDashboardHtml(
-	registry: StreamRegistry,
-	danmaku: DanmakuHub,
-	cameras: Slice[RegisteredCamera],
-	summary: TelemetrySummary,
-	alarms: Slice[AlarmEvent],
-) -> String {
-	web.RenderStudioDashboardHtml(registry, danmaku, cameras, summary, alarms)
-}
-
-pub fun RenderTelemetryJson(
-	summary: TelemetrySummary,
-	cameras: Slice[RegisteredCamera],
-	alarms: Slice[AlarmEvent],
-) -> String {
-	web.RenderTelemetryJson(summary, cameras, alarms)
-}
-
-pub fun RenderDanmakuJson(danmaku: DanmakuHub) -> String {
-	web.RenderDanmakuJson(danmaku)
-}
+pub alias GenerateStudioCspNonce = web.GenerateStudioCspNonce
+pub alias BuildStudioCspHeader = web.BuildStudioCspHeader
+pub alias StudioSecurityHeaders = web.StudioSecurityHeaders
+pub alias StudioSecurityHeadersWithNonce = web.StudioSecurityHeadersWithNonce
+pub alias SanitizeStudioSvg = web.SanitizeStudioSvg
+pub alias RenderStudioIconSvg = web.RenderStudioIconSvg
+pub alias RenderStreamTelemetryChartSvg = web.RenderStreamTelemetryChartSvg
+pub alias RenderIotTelemetryChartSvg = web.RenderIotTelemetryChartSvg
+pub alias RenderStudioDashboardHtmlWithNonce = web.RenderStudioDashboardHtmlWithNonce
+pub alias RenderStudioDashboardHtml = web.RenderStudioDashboardHtml
+pub alias RenderTelemetryJson = web.RenderTelemetryJson
+pub alias RenderDanmakuJson = web.RenderDanmakuJson

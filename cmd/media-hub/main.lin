@@ -86,7 +86,7 @@ pub fun Main() -> I64 {
 		}
 	}
 
-	let srv = match media_hub.HubServer.Start(cfg) {
+	var srv = match media_hub.HubServer.Start(cfg) {
 		.Ok(s) => s
 		.Err(e) => {
 			Println("media-hub start error: ${e.message}")
@@ -95,12 +95,19 @@ pub fun Main() -> I64 {
 	}
 
 	var statusLine = "MEDIA_HUB_READY http=${srv.httpAddr} rtmp=${srv.rtmpAddr} rtsp=${srv.rtspAddr}"
+	var mqttHubOpt: ?media_hub.IotMqttHub = .None
+	var rtpSrvOpt: ?media_hub.UdpRtpMediaReceiver = .None
+	var rtcGwOpt: ?media_hub.HubWebRtcUdpGateway = .None
+	var gbBridgeOpt: ?media_hub.Gb28181TcpHubBridge = .None
+	var httpsSrvOpt: ?media_hub.HubHttpsServer = .None
+	var rtmpsSrvOpt: ?media_hub.HubRtmpsServer = .None
 
 	if mqttListen.Len() > 0 {
 		var mHub = match media_hub.IotMqttHub.New(mqttListen) {
 			.Ok(h) => h
 			.Err(e) => {
 				Println("media-hub mqtt config error: ${e.message}")
+				srv.Stop()
 				return 1
 			}
 		}
@@ -108,9 +115,11 @@ pub fun Main() -> I64 {
 			.Ok(p) => p
 			.Err(e) => {
 				Println("media-hub mqtt start error: ${e.message}")
+				srv.Stop()
 				return 1
 			}
 		}
+		mqttHubOpt = .Some(mHub)
 		statusLine = "${statusLine} mqtt=${mqttListen}(port=${mPort})"
 	}
 
@@ -124,10 +133,16 @@ pub fun Main() -> I64 {
 			.Ok(r) => r
 			.Err(e) => {
 				Println("media-hub rtp-udp start error: ${e.message}")
+				if let .Some(h0) = mqttHubOpt {
+					var h = h0
+					h.Stop()
+				}
+				srv.Stop()
 				return 1
 			}
 		}
 		statusLine = "${statusLine} rtp_udp=${rtpSrv.rtpAddr} rtcp_udp=${rtpSrv.rtcpAddr}"
+		rtpSrvOpt = .Some(rtpSrv)
 	}
 
 	if webrtcUdpListen.Len() > 0 {
@@ -135,10 +150,20 @@ pub fun Main() -> I64 {
 			.Ok(g) => g
 			.Err(e) => {
 				Println("media-hub webrtc-udp start error: ${e.message}")
+				if let .Some(r0) = rtpSrvOpt {
+					var r = r0
+					r.Stop()
+				}
+				if let .Some(h0) = mqttHubOpt {
+					var h = h0
+					h.Stop()
+				}
+				srv.Stop()
 				return 1
 			}
 		}
 		statusLine = "${statusLine} webrtc_udp=${rtcGw.listenAddr}"
+		rtcGwOpt = .Some(rtcGw)
 	}
 
 	if gb28181Host.Len() > 0 {
@@ -147,10 +172,24 @@ pub fun Main() -> I64 {
 			.Ok(b) => b
 			.Err(e) => {
 				Println("media-hub gb28181 start error: ${e.message}")
+				if let .Some(g0) = rtcGwOpt {
+					var g = g0
+					g.Stop()
+				}
+				if let .Some(r0) = rtpSrvOpt {
+					var r = r0
+					r.Stop()
+				}
+				if let .Some(h0) = mqttHubOpt {
+					var h = h0
+					h.Stop()
+				}
+				srv.Stop()
 				return 1
 			}
 		}
 		statusLine = "${statusLine} gb28181_sip=${gb28181Host}:${gbBridge.sipPort} gb28181_rtp=${gb28181Host}:${gbBridge.rtpPort}"
+		gbBridgeOpt = .Some(gbBridge)
 	}
 
 	if httpsListen.Len() > 0 || rtmpsListen.Len() > 0 {
@@ -197,6 +236,7 @@ pub fun Main() -> I64 {
 				}
 			}
 			statusLine = "${statusLine} https=${httpsSrv.listenAddr}"
+			httpsSrvOpt = .Some(httpsSrv)
 		}
 		if rtmpsListen.Len() > 0 {
 			let rtmpsSrv = match media_hub.HubRtmpsServer.Start(rtmpsListen, tlsCfg, srv.SharedState()) {
@@ -207,12 +247,52 @@ pub fun Main() -> I64 {
 				}
 			}
 			statusLine = "${statusLine} rtmps=${rtmpsSrv.listenAddr}"
+			rtmpsSrvOpt = .Some(rtmpsSrv)
 		}
 	}
 
+	// Register pure-Lin OS SIGINT/SIGTERM graceful shutdown before announcing readiness.
+	let sigSubRes = os.ShutdownSignal()
 	Println(statusLine)
-	for true {
-		time.SleepMillis(1000)
+	match sigSubRes {
+		.Ok(sub0) => {
+			var sub = sub0
+			defer sub.Close()
+			if let .Some(sig) = sub.Wait() {
+				Println("media-hub: received ${sig.ToString()}, shutting down gracefully...")
+			}
+		}
+		.Err(_) => {
+			for true {
+				time.SleepMillis(1000)
+			}
+		}
 	}
+
+	if let .Some(r0) = rtmpsSrvOpt {
+		var r = r0
+		r.Stop()
+	}
+	if let .Some(h0) = httpsSrvOpt {
+		var h = h0
+		h.Stop()
+	}
+	if let .Some(b0) = gbBridgeOpt {
+		var b = b0
+		b.Stop()
+	}
+	if let .Some(g0) = rtcGwOpt {
+		var g = g0
+		g.Stop()
+	}
+	if let .Some(r0) = rtpSrvOpt {
+		var r = r0
+		r.Stop()
+	}
+	if let .Some(m0) = mqttHubOpt {
+		var m = m0
+		m.Stop()
+	}
+	srv.Stop()
 	0
 }
