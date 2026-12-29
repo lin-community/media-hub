@@ -334,9 +334,13 @@ fun ParseFormParam(body: String, key: String) -> String {
 fun HandleHttpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
 	var conn = connIn
 	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(5000))
+	conn.SetWriteTimeout(time.Duration.FromMillis(5000))
 	let reqBuf = List[U8].WithCapacity(4096)
 	var hdrEnd: I64 = -1
 	var contentLen: I64 = 0
+	var seenCl = false
+	var seenTe = false
 	for reqBuf.Len() < MAX_HTTP_REQ_BYTES {
 		match conn.Read(reqBuf, 2048) {
 			.Ok(n) => {
@@ -355,14 +359,60 @@ fun HandleHttpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
 								.Some(idx) => idx == 0
 								.None => false
 							}
+							let isTe = match low.IndexOf("transfer-encoding:") {
+								.Some(idx) => idx == 0
+								.None => false
+							}
+							if isTe {
+								seenTe = true
+								if seenCl {
+									WriteHttpResponse(
+										var conn,
+										"400 Bad Request",
+										"text/plain",
+										"conflicting CL/TE".Bytes(),
+										"",
+									)
+									return
+								}
+							}
 							if isCl {
+								if seenCl || seenTe {
+									WriteHttpResponse(
+										var conn,
+										"400 Bad Request",
+										"text/plain",
+										"duplicate or conflicting Content-Length".Bytes(),
+										"",
+									)
+									return
+								}
+								seenCl = true
 								let v = String.FromBytes(lines[li].Bytes()[15..lines[li].Bytes().Len()])
 									.Trim()
 								match hub_core.ParseU64Dec(v) {
-									.Some(cl) => if cl <= 32768u64 {
+									.Some(cl) => if cl > 32768u64 {
+										WriteHttpResponse(
+											var conn,
+											"413 Payload Too Large",
+											"text/plain",
+											"content-length exceeds 32 KiB limit".Bytes(),
+											"",
+										)
+										return
+									} else {
 										contentLen = cl as I64
 									}
-									.None => {}
+									.None => {
+										WriteHttpResponse(
+											var conn,
+											"400 Bad Request",
+											"text/plain",
+											"invalid Content-Length".Bytes(),
+											"",
+										)
+										return
+									}
 								}
 							}
 							li += 1
@@ -377,7 +427,17 @@ fun HandleHttpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
 		}
 	}
 	if hdrEnd < 0 {
-		WriteHttpResponse(var conn, "400 Bad Request", "text/plain", "bad request".Bytes(), "")
+		if reqBuf.Len() >= MAX_HTTP_REQ_BYTES {
+			WriteHttpResponse(
+				var conn,
+				"413 Payload Too Large",
+				"text/plain",
+				"request headers exceed limit".Bytes(),
+				"",
+			)
+		} else {
+			WriteHttpResponse(var conn, "400 Bad Request", "text/plain", "bad request".Bytes(), "")
+		}
 		return
 	}
 
@@ -710,6 +770,8 @@ fun SendRtmpResultCmd(var conn: net.TcpStream, txId: F64, code: String) {
 fun HandleRtmpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
 	var conn = connIn
 	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(10000))
+	conn.SetWriteTimeout(time.Duration.FromMillis(10000))
 	var hs = rtsp.RtmpServerHandshake.New()
 	let c0c1 = List[U8].WithCapacity(1 + rtsp.RTMP_HANDSHAKE_LEN)
 	if !ReadExactTcp(var conn, 1 + rtsp.RTMP_HANDSHAKE_LEN, c0c1) {
@@ -733,7 +795,8 @@ fun HandleRtmpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
 
 	var demux = rtsp.RtmpChunkDemuxer.New()
 	let rxBuf = List[U8].WithCapacity(8192)
-	var streamKey = "demo"
+	var streamKey = ""
+	var publishAuthorized = false
 	let msgs = List[rtsp.RtmpMessage].New()
 
 	for rxBuf.Len() < MAX_RTMP_INGEST_BYTES {
@@ -793,6 +856,7 @@ fun HandleRtmpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
 														.Err(_) => {}
 													}
 												} else if cmdName == "publish" {
+													var validKey = false
 													match rtsp.DecodeAmf0(m.payload.AsSlice(), rTx.nextOffset) {
 														.Ok(rObj) => {
 															match rtsp.DecodeAmf0(m.payload.AsSlice(), rObj.nextOffset) {
@@ -800,7 +864,10 @@ fun HandleRtmpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
 																	match rKey.value {
 																		.StringVal(sk) => {
 																			match hub_core.ValidateStreamId(sk) {
-																				.Ok(_) => streamKey = sk
+																				.Ok(_) => {
+																					streamKey = sk
+																					validKey = true
+																				}
 																				.Err(_) => {}
 																			}
 																		}
@@ -812,7 +879,14 @@ fun HandleRtmpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
 														}
 														.Err(_) => {}
 													}
-													SendRtmpResultCmd(var conn, 0.0, "NetStream.Publish.Start")
+													if validKey {
+														publishAuthorized = true
+														SendRtmpResultCmd(var conn, 0.0, "NetStream.Publish.Start")
+													} else {
+														publishAuthorized = false
+														SendRtmpResultCmd(var conn, 0.0, "NetStream.Publish.BadName")
+														return
+													}
 												}
 											}
 											.Err(_) => {}
@@ -823,7 +897,7 @@ fun HandleRtmpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
 							}
 							.Err(_) => {}
 						}
-					} else if m.msgType == rtsp.RTMP_MSG_VIDEO && m.payload.Len() > 0 {
+					} else if m.msgType == rtsp.RTMP_MSG_VIDEO && m.payload.Len() > 0 && publishAuthorized {
 						let sk = streamKey
 						let ts = m.timestamp
 						let pay = m.payload
@@ -868,6 +942,8 @@ fun AcceptRtspLoop(listener: net.TcpListener, state: ^sync.RwLock[HubState], sto
 fun HandleRtspConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
 	var conn = connIn
 	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(10000))
+	conn.SetWriteTimeout(time.Duration.FromMillis(10000))
 	let sdp = state.WithRead((st: ^HubState) => {
 		let idx = st.registry.FindIndex("demo")
 		if idx >= 0 {
@@ -956,6 +1032,10 @@ fun HandleRtspConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
 						.Err(e) => {
 							if e.kind == .TruncatedPacket {
 								break
+							}
+							let errResp = rtsp.RtspResponse.New(400u16, "Bad Request", 0u32)
+							if let .Ok(wire) = rtsp.FormatRtspResponse(errResp) {
+								_ = WriteAllTcp(var conn, wire.Bytes())
 							}
 							return
 						}

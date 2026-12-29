@@ -119,7 +119,7 @@ def RtpReceiverSession {
 			self.cycles = 0u32
 			self.seenWindow[0] = 1u64
 		} else {
-			let udelta = (seq - self.maxSeq) as U16
+			let udelta = (seq as I64 - self.maxSeq as I64 & 0xFFFF) as U16
 			if udelta == 0u16 {
 				self.packetsDuplicate += 1
 				return .Ok(.None)
@@ -136,8 +136,8 @@ def RtpReceiverSession {
 					self.seenWindow[0] = (self.seenWindow[0] << (udelta as U64)) | 1u64
 				}
 			} else {
-				// Older packet: compute backward distance
-				let back = (self.maxSeq - seq) as I64
+				// Older packet: compute backward distance safely across 16-bit wraparound
+				let back = self.maxSeq as I64 - seq as I64 & 0xFFFF
 				if back >= MAX_RTP_REORDER_WINDOW {
 					self.packetsOutOfOrder += 1
 					return .Ok(.None)

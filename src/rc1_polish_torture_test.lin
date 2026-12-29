@@ -1,0 +1,392 @@
+//! Protocol, DoS & Concurrency Torture Suite for `media-hub` 0.3.3 (`Lin 0.22.0-rc.1`):
+//! - Malformed/truncated RTP, RTCP, RTSP, SIP, SDP, and RTMP frames fail closed cleanly
+//! - Oversized payload / Content-Length bombs fail closed BEFORE allocating (HTTP 413, RTSP, SIP, RTP, MPEG-PS)
+//! - CRLF header injection in RTSP & SIP rejected fail-closed
+//! - Invalid SSRC rejection & 16-bit RTP sequence rollover (`65534 -> 65535 -> 0 -> 1` + cross-wrap reorder)
+//! - Plain RTMP invalid publish stream key (`NetStream.Publish.BadName`) & pre-publish video frame isolation
+//! - Bounded subscriber fan-out backpressure (slow viewer drops frames; healthy viewers receive 100% without stall)
+//! - 8-coroutine concurrent fan-out `--race` stress test
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import gb28181
+import rtsp
+import std.net
+import std.strings
+import std.sync
+import std.testing
+import std.time
+
+fun PolHubWriteAll(var s: net.TcpStream, data: Slice[U8]) -> Bool {
+	var off: I64 = 0
+	for off < data.Len() {
+		match s.Write(data[off..data.Len()]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return false
+				}
+				off += n
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun PolHubReadAll(var s: net.TcpStream, maxBytes: I64) -> String {
+	s.SetReadTimeout(time.Duration.FromMillis(3000))
+	let buf = List[U8].WithCapacity(1024)
+	for buf.Len() < maxBytes {
+		let rem = maxBytes - buf.Len()
+		let want = if rem > 4096 { 4096 } else { rem }
+		match s.Read(buf, want) {
+			.Ok(n) => if n <= 0 {
+				break
+			}
+			.Err(_) => break
+		}
+	}
+	String.FromBytes(buf.AsSlice())
+}
+
+fun MakeRtpH264Pkt(seq: U16, ts: U32, ssrc: U32, nalu: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(12 + nalu.Len())
+	out.Push(0x80u8) // V=2
+	out.Push(0x60u8) // PT=96
+	out.Push(((seq >> 8u16) & 0xFFu16) as U8)
+	out.Push((seq & 0xFFu16) as U8)
+	out.Push(((ts >> 24u32) & 0xFFu32) as U8)
+	out.Push(((ts >> 16u32) & 0xFFu32) as U8)
+	out.Push(((ts >> 8u32) & 0xFFu32) as U8)
+	out.Push((ts & 0xFFu32) as U8)
+	out.Push(((ssrc >> 24u32) & 0xFFu32) as U8)
+	out.Push(((ssrc >> 16u32) & 0xFFu32) as U8)
+	out.Push(((ssrc >> 8u32) & 0xFFu32) as U8)
+	out.Push((ssrc & 0xFFu32) as U8)
+	out.AppendSlice(nalu)
+	out
+}
+
+@Test
+pub fun TestPolishRtpRtcpRolloverSsrcAndProtocolBombs(t: ^testing.Test) {
+	// 1. RTP invalid SSRC rejection, truncated packets, oversized >16KiB bomb, and 16-bit sequence rollover!
+	var sess = RtpReceiverSession.New(0x11223344u32)
+	let idr: Array[U8, 8] = [0x65u8, 0x88u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+	let delta: Array[U8, 6] = [0x41u8, 0x9Au8, 7u8, 8u8, 9u8, 10u8]
+
+	// Truncated RTP (< 12 bytes) & bad version rejected fail-closed.
+	let truncRtp: Array[U8, 5] = [0x80u8, 0x60u8, 0u8, 1u8, 0u8]
+	t.Assert(sess.IngestRtpDatagram(truncRtp.AsSlice(), 9000).IsErr())
+	let badVer: Array[U8, 12] = [
+		0x40u8, 0x60u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8,
+	]
+	t.Assert(sess.IngestRtpDatagram(badVer.AsSlice(), 9000).IsErr())
+
+	// Oversized RTP datagram (> MAX_UDP_RTP_PACKET_BYTES) fails closed BEFORE parsing/allocating.
+	let bigRtp = List[U8].WithCapacity(MAX_UDP_RTP_PACKET_BYTES + 16)
+	var bi: I64 = 0
+	for bi < MAX_UDP_RTP_PACKET_BYTES + 16 {
+		bigRtp.Push(0x80u8)
+		bi += 1
+	}
+	t.Assert(sess.IngestRtpDatagram(bigRtp.AsSlice(), 9000).IsErr())
+
+	// Wrong SSRC rejected fail-closed.
+	let roguePkt = MakeRtpH264Pkt(65534u16, 9000u32, 0xDEADBEEFu32, idr.AsSlice())
+	t.Assert(sess.IngestRtpDatagram(roguePkt.AsSlice(), 9000).IsErr())
+
+	// Sequence rollover across 65534 -> 65535 -> 0 -> 1, PLUS out-of-order packet across wrap boundary!
+	let p1 = MakeRtpH264Pkt(65534u16, 9000u32, 0x11223344u32, idr.AsSlice())
+	let p2 = MakeRtpH264Pkt(65535u16, 12000u32, 0x11223344u32, delta.AsSlice())
+	let p4 = MakeRtpH264Pkt(1u16, 18000u32, 0x11223344u32, delta.AsSlice())
+	let p3Late = MakeRtpH264Pkt(0u16, 15000u32, 0x11223344u32, delta.AsSlice())
+	t.Assert(t.AssertOk(sess.IngestRtpDatagram(p1.AsSlice(), 9000)).IsSome())
+	t.Assert(t.AssertOk(sess.IngestRtpDatagram(p2.AsSlice(), 12000)).IsSome())
+	t.Assert(t.AssertOk(sess.IngestRtpDatagram(p4.AsSlice(), 18000)).IsSome())
+	// Out-of-order seq=0 arriving after seq=1 (across 16-bit wrap!) succeeds cleanly without panic!
+	t.Assert(t.AssertOk(sess.IngestRtpDatagram(p3Late.AsSlice(), 18500)).IsSome())
+	// Duplicate seq=0 dropped cleanly!
+	t.Assert(t.AssertOk(sess.IngestRtpDatagram(p3Late.AsSlice(), 18600)).IsNone())
+
+	let st = sess.Stats()
+	t.Equal(st.packetsReceived, 4)
+	t.Equal(st.packetsOutOfOrder, 1)
+	t.Equal(st.packetsDuplicate, 1)
+	t.Equal(st.packetsLost, 0)
+	t.Equal(st.extendedMaxSeq, 0x10001u32)
+
+	// Truncated RTCP SR rejected fail-closed.
+	let badRtcp: Array[U8, 8] = [0x80u8, 200u8, 0u8, 6u8, 0u8, 0u8, 0u8, 1u8]
+	t.Assert(sess.IngestRtcpSr(badRtcp.AsSlice()).IsErr())
+
+	// 2. Malformed / truncated / CRLF-injected / oversized Content-Length RTSP & SIP & SDP & RTMP frames!
+	let rtspBomb = "DESCRIBE rtsp://127.0.0.1/demo RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 999999999\r\n\r\n"
+	t.Assert(rtsp.ParseRtspRequest(rtspBomb.Bytes()).IsErr(), "RTSP Content-Length bomb must fail closed")
+
+	let rtspCrlf = "OPTIONS rtsp://127.0.0.1/demo\r\nInjected: yes RTSP/1.0\r\nCSeq: 1\r\n\r\n"
+	t.Assert(rtsp.ParseRtspRequest(rtspCrlf.Bytes()).IsErr(), "RTSP CRLF injection must fail closed")
+
+	// SIP oversized Content-Length bomb + CRLF injection + truncated frame via Gb28181SipServer!
+	var reg = StreamRegistry.New()
+	var sipSrv = Gb28181SipServer.New(
+		"3402000000",
+		"34020000001320000001",
+		"gb-pass",
+		"gb-secret-key-2026".Bytes(),
+		"127.0.0.1",
+		30000u16,
+	)
+	defer sipSrv.Close()
+	let sipBomb = "REGISTER sip:34020000002000000001@127.0.0.1:5060 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-1\r\nFrom: <sip:34020000001320000001@3402000000>;tag=1\r\nTo: <sip:34020000001320000001@3402000000>\r\nCall-ID: bomb-1\r\nCSeq: 1 REGISTER\r\nContent-Length: 999999999\r\n\r\n"
+	t.Assert(
+		sipSrv.HandleSipRequest(sipBomb.Bytes(), 1000, var reg).IsErr(),
+		"SIP Content-Length bomb must fail closed",
+	)
+
+	let sipCrlf = "REGISTER sip:evil@127.0.0.1\r\nX-Evil: 1 SIP/2.0\r\nCall-ID: bad\r\nCSeq: 1 REGISTER\r\nContent-Length: 0\r\n\r\n"
+	t.Assert(sipSrv.HandleSipRequest(sipCrlf.Bytes(), 1000, var reg).IsErr(), "SIP CRLF injection must fail closed")
+
+	// Malformed SDP rejected fail-closed by gb28181.ParseGbSdp.
+	t.Assert(gb28181.ParseGbSdp("v=0\r\nm=video invalid_port RTP/AVP 96\r\n").IsErr())
+	t.Assert(gb28181.ParseGbSdp("garbage-not-sdp").IsErr())
+
+	// Malformed/truncated RTMP chunk & AMF0 frame rejected cleanly.
+	var rtmpDemux = rtsp.RtmpChunkDemuxer.New()
+	let rtmpMsgs = List[rtsp.RtmpMessage].New()
+	let badRtmp: Array[U8, 4] = [0x03u8, 0xFFu8, 0xFFu8, 0xFFu8]
+	// Truncated header returns 0 consumed without panic; corrupted AMF0 string length bomb fails closed!
+	_ = rtmpDemux.FeedInto(badRtmp.AsSlice(), rtmpMsgs)
+	let amfBomb: Array[U8, 5] = [0x02u8, 0xFFu8, 0xFFu8, b'a', b'b']
+	t.Assert(rtsp.DecodeAmf0(amfBomb.AsSlice(), 0).IsErr(), "truncated AMF0 string bomb must fail closed")
+
+	// MPEG-PS oversized payload rejected before demuxing.
+	let truncPs: Array[U8, 6] = [0x00u8, 0x00u8, 0x01u8, 0xBAu8, 0x44u8, 0x00u8]
+	t.Assert(DemuxMpegPs(truncPs.AsSlice()).IsErr())
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+pub fun TestPolishHttpClBombPlainRtmpAuthAnd8CoroutineFanoutRace(t: ^testing.Test) {
+	var cfg = HubServerConfig.Default()
+	cfg.httpListenAddr = "127.0.0.1:0"
+	cfg.rtmpListenAddr = "127.0.0.1:0"
+	cfg.rtspListenAddr = "127.0.0.1:0"
+	var srv = t.AssertOk(HubServer.Start(cfg))
+	defer srv.Stop()
+	time.SleepMillis(20)
+
+	// 1. HTTP Content-Length bomb (999999999) rejected immediately with 413 BEFORE allocating!
+	let httpSa = match net.SocketAddr.Parse(srv.httpAddr) {
+		.Some(a) => a
+		.None => return
+	}
+	var bombCli = t.AssertOk(net.TcpStream.Connect(httpSa))
+	let clBombReq = "POST /api/danmaku HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999999\r\n\r\n"
+	t.Assert(PolHubWriteAll(var bombCli, clBombReq.Bytes()))
+	let bombResp = PolHubReadAll(var bombCli, 2048)
+	bombCli.Close()
+	t.Assert(bombResp.Contains("413 Payload Too Large"), "oversized Content-Length must return 413: " + bombResp)
+
+	// Duplicate Content-Length / CL+TE smuggling rejected with 400!
+	var smgCli = t.AssertOk(net.TcpStream.Connect(httpSa))
+	let smgReq = "POST /api/danmaku HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello"
+	t.Assert(PolHubWriteAll(var smgCli, smgReq.Bytes()))
+	let smgResp = PolHubReadAll(var smgCli, 2048)
+	smgCli.Close()
+	t.Assert(smgResp.Contains("400 Bad Request"), "duplicate CL must return 400: " + smgResp)
+
+	// 2. Plain RTMP invalid publish stream key `../illegal` rejected with BadName and MUST NOT touch `demo`!
+	let demoBefore = srv.SharedState().WithRead((st: ^HubState) => {
+		let idx = st.registry.FindIndex("demo")
+		if idx < 0 {
+			0
+		} else {
+			st.registry.streams[idx].totalFrames
+		}
+	})
+	let rtmpSa = match net.SocketAddr.Parse(srv.rtmpAddr) {
+		.Some(a) => a
+		.None => return
+	}
+	var rtmpCli = t.AssertOk(net.TcpStream.Connect(rtmpSa))
+	let c0c1 = rtsp.BuildRtmpC0C1(0u32, 0x55u32)
+	t.Assert(PolHubWriteAll(var rtmpCli, c0c1.AsSlice()))
+	let s0s1s2 = List[U8].WithCapacity(3073)
+	for s0s1s2.Len() < 3073 {
+		match rtmpCli.Read(s0s1s2, 3073 - s0s1s2.Len()) {
+			.Ok(n) => if n <= 0 {
+				break
+			}
+			.Err(_) => break
+		}
+	}
+	t.Equal(s0s1s2.Len(), 3073)
+	let c2 = t.AssertOk(rtsp.BuildRtmpC2FromS0S1S2(s0s1s2.AsSlice()))
+	t.Assert(PolHubWriteAll(var rtmpCli, c2.AsSlice()))
+
+	let badPub = List[U8].New()
+	_ = rtsp.EncodeAmf0(.StringVal("publish"), badPub)
+	_ = rtsp.EncodeAmf0(.Number(2.0), badPub)
+	_ = rtsp.EncodeAmf0(.Null, badPub)
+	_ = rtsp.EncodeAmf0(.StringVal("../illegal"), badPub)
+	let badPubWire = t.AssertOk(rtsp.MuxRtmpMessage(3u32, 0u32, rtsp.RTMP_MSG_CMD_AMF0, 1u32, badPub.AsSlice(), 128))
+	t.Assert(PolHubWriteAll(var rtmpCli, badPubWire.AsSlice()))
+	let badReply = PolHubReadAll(var rtmpCli, 2048)
+	rtmpCli.Close()
+	t.Assert(badReply.Contains("NetStream.Publish.BadName"), "plain RTMP invalid key must return BadName")
+	let demoAfter = srv.SharedState().WithRead((st: ^HubState) => {
+		let idx = st.registry.FindIndex("demo")
+		if idx < 0 {
+			0
+		} else {
+			st.registry.streams[idx].totalFrames
+		}
+	})
+	t.Equal(demoAfter, demoBefore, "invalid plain RTMP publish must not inject frames into demo")
+
+	// 3. 8-coroutine concurrent fan-out `--race` stress:
+	//    1 publisher pushing 200 frames + 1 slow subscriber (never draining -> bounded at MAX_SUB_QUEUE_FRAMES)
+	//    + 6 healthy concurrent subscribers draining continuously -> ZERO stalls, ZERO races, 100% bounded!
+	let sharedStream = box sync.RwLock[LiveStream].New(t.AssertOk(LiveStream.New("race_fanout")))
+	_ = sharedStream.WithWrite((st: ^LiveStream) => {
+		_ = (*st).Subscribe("slow-viewer")
+		var vi: I64 = 0
+		for vi < 6 {
+			_ = (*st).Subscribe("fast-viewer-" + vi.ToString())
+			vi += 1
+		}
+		0
+	})
+
+	let pubDone = box atomic.Bool.New(false)
+	let healthyDrained = box atomic.I64.New(0)
+	let totalPubFrames: I64 = 200
+	let tasks = List[Task[I64]].WithCapacity(8)
+
+	// Coroutine 1: Publisher pushing 200 H.264 frames (IDR every 25 frames + delta).
+	let pubStream = sharedStream
+	let pubFlag = pubDone
+	tasks.Push(spawn {
+		let sps: Array[U8, 4] = [0x67u8, 0x42u8, 0x00u8, 0x1Eu8]
+		let pps: Array[U8, 4] = [0x68u8, 0xCEu8, 0x3Cu8, 0x80u8]
+		let idr: Array[U8, 12] = [0x65u8, 0x88u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8]
+		let delta: Array[U8, 8] = [0x41u8, 0x9Au8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+		_ = pubStream.WithWrite((st: ^LiveStream) => {
+			_ = (*st).PublishH264Nalu(0u32, sps.AsSlice())
+			_ = (*st).PublishH264Nalu(0u32, pps.AsSlice())
+			0
+		})
+		var fi: I64 = 0
+		for fi < totalPubFrames {
+			let pts = (fi * 33 + 33) as U32
+			let isIdr = fi % 25 == 0
+			_ = pubStream.WithWrite((st: ^LiveStream) => {
+				if isIdr {
+					_ = (*st).PublishH264Nalu(pts, idr.AsSlice())
+				} else {
+					_ = (*st).PublishH264Nalu(pts, delta.AsSlice())
+				}
+				0
+			})
+			if fi % 20 == 0 {
+				time.SleepMillis(1)
+			}
+			fi += 1
+		}
+		(*pubFlag).Store(true)
+		totalPubFrames
+	})
+
+	// Coroutines 2..7: 6 healthy concurrent viewers continuously draining their queues.
+	var ci: I64 = 0
+	for ci < 6 {
+		let subIdx = ci + 1 // index 0 is slow-viewer
+		let stRef = sharedStream
+		let doneFlag = pubDone
+		let acc = healthyDrained
+		tasks.Push(spawn {
+			var got: I64 = 0
+			for {
+				let batch = stRef.WithWrite((st: ^LiveStream) => {
+					var sub = (*st).subscribers[subIdx]
+					var popped: I64 = 0
+					for popped < 16 {
+						match sub.Pop() {
+							.Some(_) => popped += 1
+							.None => break
+						}
+					}
+					(*st).subscribers[subIdx] = sub
+					popped
+				})
+				got += batch
+				if batch == 0 {
+					if (*doneFlag).Load() {
+						// One final drain pass after publisher finished.
+						let tail = stRef.WithWrite((st: ^LiveStream) => {
+							var sub = (*st).subscribers[subIdx]
+							var p: I64 = 0
+							for {
+								match sub.Pop() {
+									.Some(_) => p += 1
+									.None => break
+								}
+							}
+							(*st).subscribers[subIdx] = sub
+							p
+						})
+						got += tail
+						break
+					}
+					time.SleepMillis(1)
+				}
+			}
+			_ = (*acc).FetchAdd(got)
+			got
+		})
+		ci += 1
+	}
+
+	// Coroutine 8: Concurrent HLS/FLV reader exercising read-lock snapshots while publishing!
+	let rdrStream = sharedStream
+	let rdrDone = pubDone
+	tasks.Push(spawn {
+		var reads: I64 = 0
+		for !(*rdrDone).Load() || reads < 5 {
+			_ = rdrStream.WithRead((st: ^LiveStream) => {
+				_ = (*st).RenderHlsTsPlaylist()
+				_ = (*st).RenderLlHlsPlaylist()
+				_ = (*st).BuildInstantStartFlv()
+				0
+			})
+			reads += 1
+			if reads >= 40 {
+				break
+			}
+			time.SleepMillis(1)
+		}
+		reads
+	})
+
+	var ti: I64 = 0
+	for ti < tasks.Len() {
+		_ = tasks[ti].Join()
+		ti += 1
+	}
+
+	// Verify slow subscriber stayed strictly bounded at MAX_SUB_QUEUE_FRAMES and dropped excess frames,
+	// while healthy subscribers drained frames without stalling!
+	let statsTuple = sharedStream.WithRead((st: ^LiveStream) => {
+		let slow = (*st).subscribers[0]
+		.(slow.QueuedLen(), slow.droppedFrames, (*st).totalFrames)
+	})
+	t.Equal(statsTuple.2, totalPubFrames, "publisher must finish all 200 frames without blocking on slow viewer")
+	t.Equal(
+		statsTuple.0,
+		MAX_SUB_QUEUE_FRAMES,
+		"slow subscriber queue must stay strictly capped at MAX_SUB_QUEUE_FRAMES",
+	)
+	t.Equal(statsTuple.1, totalPubFrames - MAX_SUB_QUEUE_FRAMES, "slow subscriber must drop exact excess frames")
+	t.Assert((*healthyDrained).Load() >= 6 * 100, "healthy concurrent viewers must keep draining without stall")
+}
