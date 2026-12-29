@@ -1,6 +1,6 @@
 [package]
 name = "media-hub"
-version = "0.3.0"
+version = "0.3.1"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin live streaming & IoT hub (v0.3) powered by gb28181 (SIP/SM3/MANSCDP/MPEG-PS), webrtc (WHIP/WHEP ICE/DTLS/SRTP/SFU), playable HLS MPEG-TS (.ts), UDP RTP/RTCP, embedded smart-mqtt broker, HTTPS/RTMPS TLS 1.3 (+mTLS), RTMP/RTSP/HTTP-FLV/LL-HLS, FEC co-hosting, Modbus/TSDB, and zero-CDN svg/icons/chart/loom-ui Studio Console."
@@ -15,12 +15,12 @@ entry = "cmd/media-hub"
 "lin-community/rtsp" = ">=0.1.0"
 "lin-community/player" = ">=0.1.0"
 "lin-community/video" = ">=0.1.0"
-"lin-community/lin-link" = ">=0.1.0"
+lin_link = { pkg = "lin-community/lin-link", version = ">=0.1.0" }
 "lin-community/modbus" = ">=0.1.2"
-"lin-community/tsdb-ring" = ">=0.1.4"
-"lin-community/loom-ui" = ">=0.1.0"
-"lin-community/gui-kit" = ">=0.1.0"
-"lin-community/smart-mqtt" = ">=0.1.1"
+tsdb_ring = { pkg = "lin-community/tsdb-ring", version = ">=0.1.4" }
+loom_ui = { pkg = "lin-community/loom-ui", version = ">=0.1.0" }
+gui_kit = { pkg = "lin-community/gui-kit", version = ">=0.1.0" }
+smart_mqtt = { pkg = "lin-community/smart-mqtt", version = ">=0.1.1" }
 "lin-community/mqtt" = ">=0.1.1"
 "lin-community/tls" = ">=0.5.0"
 "lin-community/gb28181" = "^0.1.0"
