@@ -6,6 +6,7 @@ import gui_kit
 import media_player
 import std.strings
 import video
+import iot_media_hub.core
 
 // --- Cross-Layer DIP: `video` VP8 Implementing `media_player.VideoCodec` ---
 
@@ -64,15 +65,15 @@ pub fun EncodeRgbaToVp8Packet(
 	height: I64,
 	rgba: Slice[U8],
 	ptsUs: I64,
-) -> media_player.EncodedPacket ! HubError {
+) -> media_player.EncodedPacket ! core.HubError {
 	let limits = video.VideoLimits.Default()
 	let yuv = match video.RgbaToYuv420p(rgba, width, height, .Bt601, limits) {
 		.Ok(f) => f
-		.Err(e) => return .Err(NewHubError(.CodecFailed, e.message))
+		.Err(e) => return .Err(core.NewHubError(.CodecFailed, e.message))
 	}
 	let encoded = match video.EncodeVp8Keyframe(yuv, video.Vp8EncodeOptions.Default(), limits) {
 		.Ok(b) => b
-		.Err(e) => return .Err(NewHubError(.CodecFailed, e.message))
+		.Err(e) => return .Err(core.NewHubError(.CodecFailed, e.message))
 	}
 	.Ok(media_player.EncodedPacket{
 		ptsUs: ptsUs
@@ -83,10 +84,10 @@ pub fun EncodeRgbaToVp8Packet(
 }
 
 /// Packs RGBA8888 byte slice into `gui_kit` packed `U32` pixel buffer without reallocating `dst`.
-pub fun PackRgbaBytesToU32Into(rgba: Slice[U8], dst: List[U32]) -> Unit ! HubError {
+pub fun PackRgbaBytesToU32Into(rgba: Slice[U8], dst: List[U32]) -> Unit ! core.HubError {
 	let n = rgba.Len()
 	if (n & 3) != 0 {
-		return .Err(NewHubError(.InvalidPacket, "iot-media-hub: RGBA buffer length not divisible by 4"))
+		return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: RGBA buffer length not divisible by 4"))
 	}
 	dst.Clear()
 	var i: I64 = 0
@@ -118,11 +119,11 @@ pub struct DesktopPlayerConsole {
 }
 
 def DesktopPlayerConsole {
-	pub fun New(width: I64, height: I64, lrcText: String) -> DesktopPlayerConsole ! HubError {
+	pub fun New(width: I64, height: I64, lrcText: String) -> DesktopPlayerConsole ! core.HubError {
 		let lyrics = if lrcText.Bytes().Len() > 0 {
 			match media_player.ParseLrc(lrcText) {
 				.Ok(ls) => ls
-				.Err(e) => return .Err(NewHubError(.CodecFailed, e.message))
+				.Err(e) => return .Err(core.NewHubError(.CodecFailed, e.message))
 			}
 		} else {
 			List[media_player.LrcLine].New()
@@ -168,7 +169,7 @@ def DesktopPlayerConsole {
 		audioSamples: List[F32],
 		audioPtsUs: I64,
 		durationMs: I64,
-	) -> U64 ! HubError {
+	) -> U64 ! core.HubError {
 		// 1) Process audio through gain + 3-band EQ + VU meter and push to AudioMaster clock
 		let sl = audioSamples.AsSlice()
 		media_player.ApplyGainBalanceInPlace(sl, 2, 0.9 as F32, 0.0 as F32, false)
@@ -183,14 +184,14 @@ def DesktopPlayerConsole {
 		}
 		_ = match self.player.PushAudioChunk(chunk, wallUs) {
 			.Ok(_) => 0
-			.Err(e) => return .Err(NewHubError(.CodecFailed, e.message))
+			.Err(e) => return .Err(core.NewHubError(.CodecFailed, e.message))
 		}
 		_ = self.player.PopAudioChunk()
 
 		// 2) Decode VP8 packet through `media_player.VideoCodec` DIP trait
 		_ = match self.player.PushVideoPacket[Vp8VideoCodec](videoPkt, var self.codec) {
 			.Ok(_) => 0
-			.Err(e) => return .Err(NewHubError(.CodecFailed, e.message))
+			.Err(e) => return .Err(core.NewHubError(.CodecFailed, e.message))
 		}
 
 		// 3) Advance A/V synchronizer and resolve synchronized LRC lyric
@@ -245,7 +246,7 @@ def DesktopPlayerConsole {
 					self.rgbaScratch.AsSlice(),
 				) {
 					.Ok(_) => 0
-					.Err(e) => return .Err(NewHubError(.CodecFailed, e.message))
+					.Err(e) => return .Err(core.NewHubError(.CodecFailed, e.message))
 				}
 				try PackRgbaBytesToU32Into(self.rgbaScratch.AsSlice(), self.pixelScratch)
 				gui_kit.DrawCanvasViewport[gui_kit.SoftwareSurface](

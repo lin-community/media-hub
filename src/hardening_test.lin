@@ -233,7 +233,7 @@ fun TestHardeningRtmpsInvalidPublishRejectedAndMqttAuth(t: ^testing.Test) {
 	}
 	t.Assert(strm.WriteAll(c0c1).IsOk())
 	let s0s1s2 = List[U8].WithCapacity(1 + rtsp.RTMP_HANDSHAKE_LEN * 2)
-	t.Assert(ReadExactTls(var strm, 1 + rtsp.RTMP_HANDSHAKE_LEN * 2, s0s1s2))
+	t.Assert(TestReadExactTls(var strm, 1 + rtsp.RTMP_HANDSHAKE_LEN * 2, s0s1s2))
 	let c2 = List[U8].WithCapacity(rtsp.RTMP_HANDSHAKE_LEN)
 	c2.AppendSlice(s0s1s2.AsSlice()[1..1 + rtsp.RTMP_HANDSHAKE_LEN])
 	t.Assert(strm.WriteAll(c2).IsOk())

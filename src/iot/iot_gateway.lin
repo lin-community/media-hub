@@ -9,6 +9,8 @@ import modbus
 import rtsp
 import std.strings
 import tsdb_ring
+import iot_media_hub.core
+import iot_media_hub.media
 
 /// Hard bounds for `IotGateway` camera registry and alarm history.
 pub const MAX_REGISTERED_CAMERAS: I64 = 128
@@ -67,17 +69,17 @@ pub struct MqttLiteTelemetry {
 }
 
 /// Parses a bounded MQTT-lite PUBLISH frame (`<= 4 KiB`) with overflow-safe bounds checks.
-pub fun ParseMqttLitePublish(buf: Slice[U8]) -> MqttLiteTelemetry ! HubError {
+pub fun ParseMqttLitePublish(buf: Slice[U8]) -> MqttLiteTelemetry ! core.HubError {
 	let n = buf.Len()
 	if n > MAX_MQTT_TELEMETRY_BYTES {
-		return .Err(NewHubError(.LimitExceeded, "iot-media-hub: MQTT-lite telemetry exceeds 4 KiB"))
+		return .Err(core.NewHubError(.LimitExceeded, "iot-media-hub: MQTT-lite telemetry exceeds 4 KiB"))
 	}
-	if !HasBytes(n, 0, 4) {
-		return .Err(NewHubError(.InvalidPacket, "iot-media-hub: truncated MQTT-lite packet"))
+	if !core.HasBytes(n, 0, 4) {
+		return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: truncated MQTT-lite packet"))
 	}
 	let pktType = (buf[0] >> 4u8) & 0x0Fu8
 	if pktType != 3u8 {
-		return .Err(NewHubError(.InvalidPacket, "iot-media-hub: expected MQTT PUBLISH (type 3)"))
+		return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: expected MQTT PUBLISH (type 3)"))
 	}
 	// Decode 1-or-2 byte MQTT variable remaining length
 	var off: I64 = 1
@@ -85,8 +87,8 @@ pub fun ParseMqttLitePublish(buf: Slice[U8]) -> MqttLiteTelemetry ! HubError {
 	var mult: I64 = 1
 	var steps: I64 = 0
 	for steps < 2 {
-		if !HasBytes(n, off, 1) {
-			return .Err(NewHubError(.InvalidPacket, "iot-media-hub: truncated MQTT remaining length"))
+		if !core.HasBytes(n, off, 1) {
+			return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: truncated MQTT remaining length"))
 		}
 		let eb = buf[off]
 		off += 1
@@ -97,17 +99,17 @@ pub fun ParseMqttLitePublish(buf: Slice[U8]) -> MqttLiteTelemetry ! HubError {
 		mult *= 128
 		steps += 1
 	}
-	if !HasBytes(n, off, remLen) || remLen < 2 {
-		return .Err(NewHubError(.InvalidPacket, "iot-media-hub: MQTT remaining length out of bounds"))
+	if !core.HasBytes(n, off, remLen) || remLen < 2 {
+		return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: MQTT remaining length out of bounds"))
 	}
 	let topicLen = (((buf[off] as U16) << 8u16) | (buf[off + 1] as U16)) as I64
 	off += 2
 	if topicLen < 1 || topicLen > 128 || remLen - 2 < topicLen {
-		return .Err(NewHubError(.InvalidPacket, "iot-media-hub: invalid MQTT topic length"))
+		return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: invalid MQTT topic length"))
 	}
 	let topic = String.FromBytes(buf[off..off + topicLen])
 	if rtsp.HasCrlf(topic) {
-		return .Err(NewHubError(.HeaderInjection, "iot-media-hub: CRLF in MQTT topic"))
+		return .Err(core.NewHubError(.HeaderInjection, "iot-media-hub: CRLF in MQTT topic"))
 	}
 	let payStart = off + topicLen
 	let payLen = remLen - 2 - topicLen
@@ -131,11 +133,11 @@ pub struct IotGateway {
 }
 
 def IotGateway {
-	pub fun New(alarmThreshold: F64, linkedStreamId: String) -> IotGateway ! HubError {
-		try ValidateStreamId(linkedStreamId)
+	pub fun New(alarmThreshold: F64, linkedStreamId: String) -> IotGateway ! core.HubError {
+		try core.ValidateStreamId(linkedStreamId)
 		let ring = match tsdb_ring.TsdbRing.New(16, 1024) {
 			.Ok(r) => r
-			.Err(e) => return .Err(NewHubError(.IotFailed, e.message))
+			.Err(e) => return .Err(core.NewHubError(.IotFailed, e.message))
 		}
 		.Ok(IotGateway{
 			ring: ring
@@ -152,18 +154,18 @@ def IotGateway {
 	}
 
 	/// Registers an ONVIF camera from a WS-Discovery `ProbeMatches` XML envelope (strict XXE rejection).
-	pub fun RegisterOnvifProbeMatch(var self, xml: String, linkedStreamId: String) -> RegisteredCamera ! HubError {
-		try ValidateStreamId(linkedStreamId)
+	pub fun RegisterOnvifProbeMatch(var self, xml: String, linkedStreamId: String) -> RegisteredCamera ! core.HubError {
+		try core.ValidateStreamId(linkedStreamId)
 		if self.cameras.Len() >= MAX_REGISTERED_CAMERAS {
-			return .Err(NewHubError(.LimitExceeded, "iot-media-hub: max registered cameras reached"))
+			return .Err(core.NewHubError(.LimitExceeded, "iot-media-hub: max registered cameras reached"))
 		}
 		let dev = match rtsp.ParseOnvifProbeMatch(xml) {
 			.Ok(d) => d
 			.Err(e) => {
 				if e.kind == .XxeDetected {
-					return .Err(NewHubError(.XxeDetected, e.message))
+					return .Err(core.NewHubError(.XxeDetected, e.message))
 				}
-				return .Err(NewHubError(.IotFailed, e.message))
+				return .Err(core.NewHubError(.IotFailed, e.message))
 			}
 		}
 		let cam = RegisteredCamera{
@@ -177,18 +179,22 @@ def IotGateway {
 	}
 
 	/// Registers a GB/T 28181 camera from a SIP `REGISTER` or `INVITE` request (strict CRLF rejection).
-	pub fun RegisterGb28181Sip(var self, sipWire: Slice[U8], linkedStreamId: String) -> RegisteredCamera ! HubError {
-		try ValidateStreamId(linkedStreamId)
+	pub fun RegisterGb28181Sip(
+		var self,
+		sipWire: Slice[U8],
+		linkedStreamId: String,
+	) -> RegisteredCamera ! core.HubError {
+		try core.ValidateStreamId(linkedStreamId)
 		if self.cameras.Len() >= MAX_REGISTERED_CAMERAS {
-			return .Err(NewHubError(.LimitExceeded, "iot-media-hub: max registered cameras reached"))
+			return .Err(core.NewHubError(.LimitExceeded, "iot-media-hub: max registered cameras reached"))
 		}
 		let req = match rtsp.ParseSipRequest(sipWire) {
 			.Ok(r) => r
 			.Err(e) => {
 				if e.kind == .HeaderInjection {
-					return .Err(NewHubError(.HeaderInjection, e.message))
+					return .Err(core.NewHubError(.HeaderInjection, e.message))
 				}
-				return .Err(NewHubError(.IotFailed, e.message))
+				return .Err(core.NewHubError(.IotFailed, e.message))
 			}
 		}
 		let cam = RegisteredCamera{
@@ -210,21 +216,21 @@ def IotGateway {
 		tsMs: I64,
 		rtuFrame: Slice[U8],
 		scale: F64,
-		registry: StreamRegistry,
-	) -> F64 ! HubError {
+		registry: media.StreamRegistry,
+	) -> F64 ! core.HubError {
 		let dec = match modbus.DecodeRtuRegs(rtuFrame, unitId, 0x03u8, modbus.ModbusLimits.Default()) {
 			.Ok(d) => d
-			.Err(kind) => return .Err(NewHubError(.IotFailed, "modbus decode failed: ${kind.ToString()}"))
+			.Err(kind) => return .Err(core.NewHubError(.IotFailed, "modbus decode failed: ${kind.ToString()}"))
 		}
 		if dec.count < 1 {
-			return .Err(NewHubError(.IotFailed, "modbus response contains 0 registers"))
+			return .Err(core.NewHubError(.IotFailed, "modbus response contains 0 registers"))
 		}
 		let val = dec.values[0] as F64 * scale
 		// Fast path: avoid allocating sensorId String on normal non-alarm readings (0 allocs).
 		if val <= self.alarmThreshold {
 			_ = match self.ring.Push(tsMs, val) {
 				.Ok(_) => 0
-				.Err(e) => return .Err(NewHubError(.IotFailed, e.message))
+				.Err(e) => return .Err(core.NewHubError(.IotFailed, e.message))
 			}
 			self.lastValue = val
 			self.lastTsMs = tsMs
@@ -241,11 +247,11 @@ def IotGateway {
 		sensorId: String,
 		tsMs: I64,
 		value: F64,
-		registry: StreamRegistry,
-	) -> Bool ! HubError {
+		registry: media.StreamRegistry,
+	) -> Bool ! core.HubError {
 		_ = match self.ring.Push(tsMs, value) {
 			.Ok(_) => 0
-			.Err(e) => return .Err(NewHubError(.IotFailed, e.message))
+			.Err(e) => return .Err(core.NewHubError(.IotFailed, e.message))
 		}
 		self.lastValue = value
 		self.lastTsMs = tsMs
@@ -257,7 +263,7 @@ def IotGateway {
 			match registry.CaptureKeyFrameSnapshot(self.linkedStreamId) {
 				.Ok(kf) => {
 					snapBytes = kf.Len()
-					snapHash = HubFnv1a64(kf.AsSlice())
+					snapHash = core.HubFnv1a64(kf.AsSlice())
 				}
 				.Err(_) => {}
 			}

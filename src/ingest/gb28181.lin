@@ -4,6 +4,9 @@
 
 import rtsp
 import std.strings
+import iot_media_hub.core
+import iot_media_hub.iot
+import iot_media_hub.media
 
 /// Hard limits for untrusted GB/T 28181 MPEG-PS buffers.
 pub const MAX_MPEG_PS_BYTES: I64 = 4_194_304
@@ -63,17 +66,17 @@ pub fun SplitAnnexBNalus(data: Slice[U8]) -> List[List[U8]] {
 /// Strictly demultiplexes a GB/T 28181 MPEG-PS byte stream (Pack `0xBA`, System `0xBB`, PSM `0xBC`,
 /// Video PES `0xE0..0xEF`, Audio PES `0xC0..0xDF`) with overflow-safe bounds checks and extracts
 /// H.264 NAL units / AAC audio frames.
-pub fun DemuxMpegPs(psBuf: Slice[U8]) -> List[DemuxedPsFrame] ! HubError {
+pub fun DemuxMpegPs(psBuf: Slice[U8]) -> List[DemuxedPsFrame] ! core.HubError {
 	let n = psBuf.Len()
 	if n > MAX_MPEG_PS_BYTES {
-		return .Err(NewHubError(.LimitExceeded, "iot-media-hub: MPEG-PS payload exceeds 4 MiB"))
+		return .Err(core.NewHubError(.LimitExceeded, "iot-media-hub: MPEG-PS payload exceeds 4 MiB"))
 	}
 	let out: List[DemuxedPsFrame] = []
 	var off: I64 = 0
 	var pkts: I64 = 0
 	var lastPtsMs: U32 = 0u32
 
-	for HasBytes(n, off, 4) {
+	for core.HasBytes(n, off, 4) {
 		// Scan to next MPEG start code `00 00 01 XX`
 		if psBuf[off] != 0x00u8 || psBuf[off + 1] != 0x00u8 || psBuf[off + 2] != 0x01u8 {
 			off += 1
@@ -81,18 +84,18 @@ pub fun DemuxMpegPs(psBuf: Slice[U8]) -> List[DemuxedPsFrame] ! HubError {
 		}
 		pkts += 1
 		if pkts > MAX_MPEG_PS_PACKETS {
-			return .Err(NewHubError(.LimitExceeded, "iot-media-hub: MPEG-PS packet count limit exceeded"))
+			return .Err(core.NewHubError(.LimitExceeded, "iot-media-hub: MPEG-PS packet count limit exceeded"))
 		}
 		let code = psBuf[off + 3]
 
 		// 1. Pack Header (`0x000001BA`, minimum 14 bytes + stuffing)
 		if code == 0xBAu8 {
-			if !HasBytes(n, off, 14) {
-				return .Err(NewHubError(.InvalidPacket, "iot-media-hub: truncated MPEG-PS pack header"))
+			if !core.HasBytes(n, off, 14) {
+				return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: truncated MPEG-PS pack header"))
 			}
 			let stuffing = (psBuf[off + 13] & 0x07u8) as I64
-			if !HasBytes(n, off + 14, stuffing) {
-				return .Err(NewHubError(.InvalidPacket, "iot-media-hub: truncated MPEG-PS pack stuffing"))
+			if !core.HasBytes(n, off + 14, stuffing) {
+				return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: truncated MPEG-PS pack stuffing"))
 			}
 			off += 14 + stuffing
 			continue
@@ -105,12 +108,12 @@ pub fun DemuxMpegPs(psBuf: Slice[U8]) -> List[DemuxedPsFrame] ! HubError {
 
 		// 3. System Header (`0xBB`), Program Stream Map (`0xBC`), Padding (`0xBE`), Private (`0xBF`/`0xBD`)
 		if code == 0xBBu8 || code == 0xBCu8 || code == 0xBEu8 || code == 0xBFu8 || code == 0xBDu8 {
-			if !HasBytes(n, off, 6) {
-				return .Err(NewHubError(.InvalidPacket, "iot-media-hub: truncated MPEG-PS system/PSM header"))
+			if !core.HasBytes(n, off, 6) {
+				return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: truncated MPEG-PS system/PSM header"))
 			}
 			let segLen = ((psBuf[off + 4] as I64) << 8) | (psBuf[off + 5] as I64)
-			if !HasBytes(n, off + 6, segLen) {
-				return .Err(NewHubError(.InvalidPacket, "iot-media-hub: MPEG-PS system/PSM length out of bounds"))
+			if !core.HasBytes(n, off + 6, segLen) {
+				return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: MPEG-PS system/PSM length out of bounds"))
 			}
 			off += 6 + segLen
 			continue
@@ -120,17 +123,17 @@ pub fun DemuxMpegPs(psBuf: Slice[U8]) -> List[DemuxedPsFrame] ! HubError {
 		let isVideo = code >= 0xE0u8 && code <= 0xEFu8
 		let isAudio = code >= 0xC0u8 && code <= 0xDFu8
 		if isVideo || isAudio {
-			if !HasBytes(n, off, 9) {
-				return .Err(NewHubError(.InvalidPacket, "iot-media-hub: truncated MPEG-PS PES header"))
+			if !core.HasBytes(n, off, 9) {
+				return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: truncated MPEG-PS PES header"))
 			}
 			let pesLen = ((psBuf[off + 4] as I64) << 8) | (psBuf[off + 5] as I64)
-			if pesLen < 3 || !HasBytes(n, off + 6, pesLen) {
-				return .Err(NewHubError(.InvalidPacket, "iot-media-hub: MPEG-PS PES length out of bounds"))
+			if pesLen < 3 || !core.HasBytes(n, off + 6, pesLen) {
+				return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: MPEG-PS PES length out of bounds"))
 			}
 			let flags2 = psBuf[off + 7]
 			let hdrDataLen = psBuf[off + 8] as I64
 			if pesLen - 3 < hdrDataLen {
-				return .Err(NewHubError(.InvalidPacket, "iot-media-hub: MPEG-PS PES header_data_length exceeds PES"))
+				return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: MPEG-PS PES header_data_length exceeds PES"))
 			}
 			var ptsMs = lastPtsMs
 			if (flags2 & 0x80u8) != 0u8 && hdrDataLen >= 5 {
@@ -172,8 +175,12 @@ pub fun DemuxMpegPs(psBuf: Slice[U8]) -> List[DemuxedPsFrame] ! HubError {
 }
 
 /// Demuxes a GB/T 28181 MPEG-PS packet and publishes all extracted H.264 NALUs into `registry`.
-pub fun IngestMpegPsToStream(psBuf: Slice[U8], streamId: String, var registry: StreamRegistry) -> I64 ! HubError {
-	try ValidateStreamId(streamId)
+pub fun IngestMpegPsToStream(
+	psBuf: Slice[U8],
+	streamId: String,
+	var registry: media.StreamRegistry,
+) -> I64 ! core.HubError {
+	try core.ValidateStreamId(streamId)
 	let frames = try DemuxMpegPs(psBuf)
 	var pushed: I64 = 0
 	var i: I64 = 0
@@ -216,7 +223,7 @@ pub fun BuildMpegPsVideoPack(ptsMs: U32, annexB: Slice[U8]) -> List[U8] {
 	out.Push(0x80u8)
 	out.Push(0x80u8) // PTS present
 	out.Push(5u8)
-	AppendPesTimestamp(out, 0x20u8, ptsMs as U64 * 90u64)
+	media.AppendPesTimestamp(out, 0x20u8, ptsMs as U64 * 90u64)
 	out.AppendSlice(annexB)
 	out
 }
@@ -415,15 +422,15 @@ def Gb28181SipServer {
 		var self,
 		sipWire: Slice[U8],
 		nowMs: I64,
-		var registry: StreamRegistry,
-	) -> GbSipResponse ! HubError {
+		var registry: media.StreamRegistry,
+	) -> GbSipResponse ! core.HubError {
 		let req = match rtsp.ParseSipRequest(sipWire) {
 			.Ok(r) => r
 			.Err(e) => {
 				if e.kind == .HeaderInjection {
-					return .Err(NewHubError(.HeaderInjection, e.message))
+					return .Err(core.NewHubError(.HeaderInjection, e.message))
 				}
-				return .Err(NewHubError(.InvalidPacket, e.message))
+				return .Err(core.NewHubError(.InvalidPacket, e.message))
 			}
 		}
 		let devId = Gb28181SipServer.ExtractDeviceId(req.fromHeader)
@@ -449,7 +456,7 @@ def Gb28181SipServer {
 						))
 					}
 				}
-				if !self.devices.Has(devId) && self.devices.Len() >= MAX_REGISTERED_CAMERAS {
+				if !self.devices.Has(devId) && self.devices.Len() >= iot.MAX_REGISTERED_CAMERAS {
 					return .Ok(Gb28181SipServer.FormatSipResp(503, "Service Unavailable", req, "", "", ""))
 				}
 				self.devices.Set(devId, GbRegisteredDevice{ deviceId: devId; uri: req.uri; lastKeepaliveMs: nowMs })
@@ -462,7 +469,7 @@ def Gb28181SipServer {
 				let bodyStr = req.body
 				// Reject XXE / DOCTYPE in SIP MESSAGE XML payloads
 				if bodyStr.ToAsciiLower().Contains("<!doctype") || bodyStr.ToAsciiLower().Contains("<!entity") {
-					return .Err(NewHubError(.XxeDetected, "iot-media-hub: XXE blocked in GB28181 MESSAGE"))
+					return .Err(core.NewHubError(.XxeDetected, "iot-media-hub: XXE blocked in GB28181 MESSAGE"))
 				}
 				if let .Some(dev) = self.devices.Get(devId) {
 					self.devices.Set(
@@ -486,7 +493,7 @@ def Gb28181SipServer {
 				for cid in closedIds {
 					_ = self.sessions.Delete(cid)
 				}
-				if !self.sessions.Has(req.callId) && self.sessions.Len() >= MAX_REGISTERED_CAMERAS * 2 {
+				if !self.sessions.Has(req.callId) && self.sessions.Len() >= iot.MAX_REGISTERED_CAMERAS * 2 {
 					return .Ok(Gb28181SipServer.FormatSipResp(503, "Service Unavailable", req, "", "", ""))
 				}
 				let streamId = "gb_" + devId
@@ -495,11 +502,11 @@ def Gb28181SipServer {
 				} else {
 					streamId
 				}
-				try ValidateStreamId(safeStreamId)
+				try core.ValidateStreamId(safeStreamId)
 				let ssrc10 = "0100000001"
 				let sdp = match rtsp.BuildGbInviteSdp(devId, self.mediaRecvIp, self.mediaRecvPort, ssrc10) {
 					.Ok(s) => s
-					.Err(e) => return .Err(NewHubError(.IotFailed, e.message))
+					.Err(e) => return .Err(core.NewHubError(.IotFailed, e.message))
 				}
 				self.sessions.Set(req.callId, GbSipSession{
 					callId: req.callId

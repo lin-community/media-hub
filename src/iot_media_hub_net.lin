@@ -1,0 +1,27 @@
+//! Network-enabled root facade exports for `iot-media-hub` (`HAS_NET && HAS_THREADS`).
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import iot_media_hub.ingest
+import iot_media_hub.iot
+import iot_media_hub.server
+import iot_media_hub.tls as hub_tls
+
+// --- ingest (network) ---
+pub type UdpRtpMediaReceiver = ingest.UdpRtpMediaReceiver
+
+// --- iot (network) ---
+pub const MAX_MQTT_CONTROL_LOG: I64 = iot.MAX_MQTT_CONTROL_LOG
+pub type MqttControlCommand = iot.MqttControlCommand
+pub type IotMqttConfig = iot.IotMqttConfig
+pub type IotMqttHub = iot.IotMqttHub
+
+// --- server ---
+pub type HubServerConfig = server.HubServerConfig
+pub type HubState = server.HubState
+pub type HubServer = server.HubServer
+
+// --- tls ---
+pub type HubTlsConfig = hub_tls.HubTlsConfig
+pub type HubHttpsServer = hub_tls.HubHttpsServer
+pub type HubRtmpsServer = hub_tls.HubRtmpsServer

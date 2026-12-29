@@ -13,6 +13,10 @@ import std.strings
 import std.sync
 import std.time
 import tls
+import iot_media_hub.core as hub_core
+import iot_media_hub.media
+import iot_media_hub.server
+import iot_media_hub.web
 
 /// Validated TLS 1.3 (+ optional mTLS) credential configuration for `HubHttpsServer` and `HubRtmpsServer`.
 pub struct HubTlsConfig {
@@ -25,24 +29,24 @@ pub struct HubTlsConfig {
 
 def HubTlsConfig {
 	/// Parses and strictly validates PEM cert/key + optional mTLS client CA bundle (fail-closed).
-	pub fun BuildTlsServerConfig(self) -> tls.TlsServerConfig ! HubError {
+	pub fun BuildTlsServerConfig(self) -> tls.TlsServerConfig ! hub_core.HubError {
 		if self.certPem.Len() == 0 || self.keyPem.Len() == 0 {
-			return .Err(NewHubError(.InvalidConfig, "iot-media-hub: TLS certPem and keyPem must both be configured"))
+			return .Err(hub_core.NewHubError(.InvalidConfig, "iot-media-hub: TLS certPem and keyPem must both be configured"))
 		}
 		var srvCfg = match tls.TlsServerConfig.FromEd25519Pem(self.certPem, self.keyPem) {
 			.Ok(c) => c
-			.Err(e) => return .Err(NewHubError(.InvalidConfig, "iot-media-hub: invalid TLS PEM: " + e))
+			.Err(e) => return .Err(hub_core.NewHubError(.InvalidConfig, "iot-media-hub: invalid TLS PEM: " + e))
 		}
 		if self.requireClientAuth {
 			if self.clientRootCaPem.Len() == 0 {
-				return .Err(NewHubError(.InvalidConfig, "iot-media-hub: requireClientAuth requires clientRootCaPem"))
+				return .Err(hub_core.NewHubError(.InvalidConfig, "iot-media-hub: requireClientAuth requires clientRootCaPem"))
 			}
 			let cas = match tls.ParseX509PemBundle(self.clientRootCaPem) {
 				.Ok(cs) => cs
-				.Err(e) => return .Err(NewHubError(.InvalidConfig, "iot-media-hub: invalid clientRootCaPem: " + e))
+				.Err(e) => return .Err(hub_core.NewHubError(.InvalidConfig, "iot-media-hub: invalid clientRootCaPem: " + e))
 			}
 			if cas.Len() == 0 {
-				return .Err(NewHubError(.InvalidConfig, "iot-media-hub: clientRootCaPem contains no certificates"))
+				return .Err(hub_core.NewHubError(.InvalidConfig, "iot-media-hub: clientRootCaPem contains no certificates"))
 			}
 			srvCfg.requireClientAuth = true
 			srvCfg.clientRootCaPem = self.clientRootCaPem
@@ -59,7 +63,7 @@ pub struct HubHttpsServer {
 	listener: net.TcpListener
 	stopped: ^atomic.Bool
 	tlsCfgLock: ^sync.RwLock[tls.TlsServerConfig]
-	state: ^sync.RwLock[HubState]
+	state: ^sync.RwLock[server.HubState]
 }
 
 def HubHttpsServer {
@@ -67,10 +71,10 @@ def HubHttpsServer {
 	pub fun Start(
 		listenAddr: String,
 		tlsCfg: HubTlsConfig,
-		state: ^sync.RwLock[HubState],
-	) -> HubHttpsServer ! HubError {
+		state: ^sync.RwLock[server.HubState],
+	) -> HubHttpsServer ! hub_core.HubError {
 		let builtCfg = try tlsCfg.BuildTlsServerConfig()
-		let ln = try BindTcpAddr(listenAddr)
+		let ln = try server.BindTcpAddr(listenAddr)
 		let boundAddr = match ln.LocalAddr() {
 			.Ok(a) => a.ToString()
 			.Err(_) => listenAddr
@@ -114,7 +118,7 @@ def HubHttpsServer {
 	}
 
 	/// Atomically validates and hot-swaps the active TLS 1.3 server certificate without downtime.
-	pub fun SwapCert(self, nextCfg: HubTlsConfig) -> Unit ! HubError {
+	pub fun SwapCert(self, nextCfg: HubTlsConfig) -> Unit ! hub_core.HubError {
 		let built = try nextCfg.BuildTlsServerConfig()
 		_ = self.tlsCfgLock.WithWrite((c: ^tls.TlsServerConfig) => {
 			*c = built
@@ -138,7 +142,7 @@ fun WriteHttpsResponse(var stream: tls.TlsStream, status: String, contentType: S
 	sb.Append("\r\nContent-Length: ")
 	sb.AppendI64(body.Len())
 	sb.Append("\r\nStrict-Transport-Security: max-age=31536000; includeSubDomains\r\nConnection: close\r\n")
-	let secHdrs = StudioSecurityHeaders()
+	let secHdrs = web.StudioSecurityHeaders()
 	var i: I64 = 0
 	for i < secHdrs.Len() {
 		sb.Append(secHdrs[i].0)
@@ -157,7 +161,7 @@ fun WriteHttpsResponse(var stream: tls.TlsStream, status: String, contentType: S
 	_ = stream.WriteAll(wire)
 }
 
-fun HandleHttpsConn(tcp0: net.TcpStream, srvCfg: tls.TlsServerConfig, state: ^sync.RwLock[HubState]) {
+fun HandleHttpsConn(tcp0: net.TcpStream, srvCfg: tls.TlsServerConfig, state: ^sync.RwLock[server.HubState]) {
 	var stream = match tls.TlsServer.Accept(tcp0, srvCfg) {
 		.Ok(s) => s
 		.Err(_) => {
@@ -172,14 +176,14 @@ fun HandleHttpsConn(tcp0: net.TcpStream, srvCfg: tls.TlsServerConfig, state: ^sy
 
 	let reqBuf = List[U8].WithCapacity(4096)
 	var hdrEnd: I64 = -1
-	for reqBuf.Len() < MAX_HTTP_REQ_BYTES {
+	for reqBuf.Len() < server.MAX_HTTP_REQ_BYTES {
 		match stream.Read(4096) {
 			.Ok(chunk) => {
 				if chunk.Len() == 0 {
 					break
 				}
 				reqBuf.AppendSlice(chunk.AsSlice())
-				hdrEnd = FindCrlf2(reqBuf.AsSlice())
+				hdrEnd = server.FindCrlf2(reqBuf.AsSlice())
 				if hdrEnd >= 0 {
 					break
 				}
@@ -219,12 +223,13 @@ fun HandleHttpsConn(tcp0: net.TcpStream, srvCfg: tls.TlsServerConfig, state: ^sy
 		if let .Some(slashIdx) = rest.IndexOf("/") {
 			let sid = String.FromBytes(rb[0..slashIdx])
 			let leaf = String.FromBytes(rb[slashIdx + 1..rb.Len()])
-			if ValidateStreamId(sid).IsErr() || leaf.Contains("/") || leaf.Contains("\\") || leaf.Contains("..") {
+			if hub_core.ValidateStreamId(sid).IsErr() || leaf.Contains("/") ||
+					leaf.Contains("\\") || leaf.Contains("..") {
 				WriteHttpsResponse(var stream, "400 Bad Request", "text/plain", "invalid live segment path".Bytes())
 				return
 			}
 			if leaf == "index.m3u8" {
-				let maybePlay = state.WithRead[?String]((st: ^HubState) => {
+				let maybePlay = state.WithRead[?String]((st: ^server.HubState) => {
 					let idx = st.registry.FindIndex(sid)
 					if idx < 0 {
 						return Option[String].None
@@ -242,9 +247,9 @@ fun HandleHttpsConn(tcp0: net.TcpStream, srvCfg: tls.TlsServerConfig, state: ^sy
 				}
 				return
 			}
-			match ValidateTsSegmentFileName(leaf) {
+			match media.ValidateTsSegmentFileName(leaf) {
 				.Some(seq) => {
-					let maybeTs = state.WithRead[?List[U8]]((st: ^HubState) => {
+					let maybeTs = state.WithRead[?List[U8]]((st: ^server.HubState) => {
 						let idx = st.registry.FindIndex(sid)
 						if idx < 0 {
 							return Option[List[U8]].None
@@ -270,14 +275,14 @@ fun HandleHttpsConn(tcp0: net.TcpStream, srvCfg: tls.TlsServerConfig, state: ^sy
 		}
 		if rb.Len() > 4 && String.FromBytes(rb[rb.Len() - 4..rb.Len()]) == ".flv" {
 			let sid = String.FromBytes(rb[0..rb.Len() - 4])
-			match ValidateStreamId(sid) {
+			match hub_core.ValidateStreamId(sid) {
 				.Ok(_) => {}
 				.Err(_) => {
 					WriteHttpsResponse(var stream, "400 Bad Request", "text/plain", "invalid stream id".Bytes())
 					return
 				}
 			}
-			let maybeFlv = state.WithRead[?List[U8]]((st: ^HubState) => {
+			let maybeFlv = state.WithRead[?List[U8]]((st: ^server.HubState) => {
 				let idx = st.registry.FindIndex(sid)
 				if idx < 0 {
 					return Option[List[U8]].None
@@ -295,14 +300,14 @@ fun HandleHttpsConn(tcp0: net.TcpStream, srvCfg: tls.TlsServerConfig, state: ^sy
 		}
 		if rb.Len() > 5 && String.FromBytes(rb[rb.Len() - 5..rb.Len()]) == ".m3u8" {
 			let sid = String.FromBytes(rb[0..rb.Len() - 5])
-			match ValidateStreamId(sid) {
+			match hub_core.ValidateStreamId(sid) {
 				.Ok(_) => {}
 				.Err(_) => {
 					WriteHttpsResponse(var stream, "400 Bad Request", "text/plain", "invalid stream id".Bytes())
 					return
 				}
 			}
-			let maybeM3u8 = state.WithRead[?String]((st: ^HubState) => {
+			let maybeM3u8 = state.WithRead[?String]((st: ^server.HubState) => {
 				let idx = st.registry.FindIndex(sid)
 				if idx < 0 {
 					return Option[String].None
@@ -329,17 +334,17 @@ pub struct HubRtmpsServer {
 	listener: net.TcpListener
 	stopped: ^atomic.Bool
 	tlsCfgLock: ^sync.RwLock[tls.TlsServerConfig]
-	state: ^sync.RwLock[HubState]
+	state: ^sync.RwLock[server.HubState]
 }
 
 def HubRtmpsServer {
 	pub fun Start(
 		listenAddr: String,
 		tlsCfg: HubTlsConfig,
-		state: ^sync.RwLock[HubState],
-	) -> HubRtmpsServer ! HubError {
+		state: ^sync.RwLock[server.HubState],
+	) -> HubRtmpsServer ! hub_core.HubError {
 		let builtCfg = try tlsCfg.BuildTlsServerConfig()
-		let ln = try BindTcpAddr(listenAddr)
+		let ln = try server.BindTcpAddr(listenAddr)
 		let boundAddr = match ln.LocalAddr() {
 			.Ok(a) => a.ToString()
 			.Err(_) => listenAddr
@@ -420,7 +425,7 @@ fun SendRtmpsResultCmd(var stream: tls.TlsStream, txId: F64, code: String) {
 	}
 }
 
-fun HandleRtmpsConn(tcp0: net.TcpStream, srvCfg: tls.TlsServerConfig, state: ^sync.RwLock[HubState]) {
+fun HandleRtmpsConn(tcp0: net.TcpStream, srvCfg: tls.TlsServerConfig, state: ^sync.RwLock[server.HubState]) {
 	var stream = match tls.TlsServer.Accept(tcp0, srvCfg) {
 		.Ok(s) => s
 		.Err(_) => {
@@ -459,7 +464,7 @@ fun HandleRtmpsConn(tcp0: net.TcpStream, srvCfg: tls.TlsServerConfig, state: ^sy
 	var publishAccepted = false
 	let msgs = List[rtsp.RtmpMessage].New()
 
-	for rxBuf.Len() < MAX_RTMP_INGEST_BYTES {
+	for rxBuf.Len() < server.MAX_RTMP_INGEST_BYTES {
 		match stream.Read(4096) {
 			.Ok(chunk) => {
 				if chunk.Len() == 0 {
@@ -520,7 +525,7 @@ fun HandleRtmpsConn(tcp0: net.TcpStream, srvCfg: tls.TlsServerConfig, state: ^sy
 												}
 											}
 										}
-										if ValidateStreamId(parsedKey).IsErr() {
+										if hub_core.ValidateStreamId(parsedKey).IsErr() {
 											SendRtmpsResultCmd(var stream, 0.0, "NetStream.Publish.BadName")
 											return
 										}
@@ -538,7 +543,7 @@ fun HandleRtmpsConn(tcp0: net.TcpStream, srvCfg: tls.TlsServerConfig, state: ^sy
 						let sk = streamKey
 						let ts = m.timestamp
 						let pay = m.payload
-						_ = state.WithWrite((st: ^HubState) => {
+						_ = state.WithWrite((st: ^server.HubState) => {
 							let pSl = pay.AsSlice()
 							if pSl.Len() >= 6 && (pSl[0] == 0x17u8 || pSl[0] == 0x27u8) && pSl[1] == 0x01u8 {
 								_ = st.registry.PublishNalu(sk, ts, pSl[5..pSl.Len()])

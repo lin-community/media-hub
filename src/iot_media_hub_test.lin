@@ -15,6 +15,40 @@ fun IsHubErr[T](res: T ! HubError, expected: HubErrorKind) -> Bool {
 	}
 }
 
+fun TestWriteAllTcp(var conn: net.TcpStream, data: Slice[U8]) -> Bool {
+	var off: I64 = 0
+	let n = data.Len()
+	for off < n {
+		match conn.Write(data[off..n]) {
+			.Ok(w) => {
+				if w <= 0 {
+					return false
+				}
+				off += w
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun TestReadExactTcp(var conn: net.TcpStream, need: I64, dst: List[U8]) -> Bool {
+	dst.Clear()
+	for dst.Len() < need {
+		let rem = need - dst.Len()
+		let want = if rem > 4096 { 4096 } else { rem }
+		match conn.Read(dst, want) {
+			.Ok(n) => {
+				if n <= 0 {
+					return false
+				}
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
 fun MakeTestRgba(w: I64, h: I64, phase: U8) -> List[U8] {
 	let out = List[U8].WithCapacity(w * h * 4)
 	var y: I64 = 0
@@ -418,7 +452,7 @@ fun TestClientHttpRoundTrip(addr: String, req: String) -> String {
 		.Err(e) => panic e.ToString()
 	}
 	defer conn.Close()
-	_ = WriteAllTcp(var conn, req.Bytes())
+	_ = TestWriteAllTcp(var conn, req.Bytes())
 	let out = List[U8].WithCapacity(4096)
 	for true {
 		match conn.Read(out, 2048) {
@@ -456,14 +490,14 @@ fun TestLiveMultiProtocolServerHttpRtmpRtspAndRace(t: ^testing.Test) {
 		.Err(e) => panic e.ToString()
 	}
 	let c0c1 = rtsp.BuildRtmpC0C1(0u32, 0x99u32)
-	t.Assert(WriteAllTcp(var rtmpConn, c0c1.AsSlice()))
+	t.Assert(TestWriteAllTcp(var rtmpConn, c0c1.AsSlice()))
 	let s0s1s2 = List[U8].WithCapacity(3073)
-	t.Assert(ReadExactTcp(var rtmpConn, 3073, s0s1s2))
+	t.Assert(TestReadExactTcp(var rtmpConn, 3073, s0s1s2))
 	let c2 = match rtsp.BuildRtmpC2FromS0S1S2(s0s1s2.AsSlice()) {
 		.Ok(b) => b
 		.Err(e) => panic e.message
 	}
-	t.Assert(WriteAllTcp(var rtmpConn, c2.AsSlice()))
+	t.Assert(TestWriteAllTcp(var rtmpConn, c2.AsSlice()))
 
 	// Send RTMP publish("livecam") + Video IDR
 	let pubBody = List[U8].New()
@@ -482,8 +516,8 @@ fun TestLiveMultiProtocolServerHttpRtmpRtspAndRace(t: ^testing.Test) {
 		.Ok(w) => w
 		.Err(e) => panic e.message
 	}
-	t.Assert(WriteAllTcp(var rtmpConn, pubWire.AsSlice()))
-	t.Assert(WriteAllTcp(var rtmpConn, vidWire.AsSlice()))
+	t.Assert(TestWriteAllTcp(var rtmpConn, pubWire.AsSlice()))
+	t.Assert(TestWriteAllTcp(var rtmpConn, vidWire.AsSlice()))
 	time.SleepMillis(30)
 	rtmpConn.Close()
 
@@ -550,7 +584,7 @@ fun TestLiveMultiProtocolServerHttpRtmpRtspAndRace(t: ^testing.Test) {
 	}
 	defer rtspConn.Close()
 	let uri = "rtsp://127.0.0.1/demo"
-	t.Assert(WriteAllTcp(var rtspConn, "OPTIONS ${uri} RTSP/1.0\r\nCSeq: 1\r\n\r\n".Bytes()))
+	t.Assert(TestWriteAllTcp(var rtspConn, "OPTIONS ${uri} RTSP/1.0\r\nCSeq: 1\r\n\r\n".Bytes()))
 	let rBuf = List[U8].WithCapacity(2048)
 	_ = rtspConn.Read(rBuf, 2048)
 	t.Assert(match String.FromBytes(rBuf.AsSlice()).IndexOf("200 OK") {
@@ -560,7 +594,7 @@ fun TestLiveMultiProtocolServerHttpRtmpRtspAndRace(t: ^testing.Test) {
 
 	// Unauthenticated DESCRIBE -> 401 with Digest nonce
 	rBuf.Clear()
-	t.Assert(WriteAllTcp(var rtspConn, "DESCRIBE ${uri} RTSP/1.0\r\nCSeq: 2\r\n\r\n".Bytes()))
+	t.Assert(TestWriteAllTcp(var rtspConn, "DESCRIBE ${uri} RTSP/1.0\r\nCSeq: 2\r\n\r\n".Bytes()))
 	_ = rtspConn.Read(rBuf, 2048)
 	let ch401 = String.FromBytes(rBuf.AsSlice())
 	t.Assert(match ch401.IndexOf("401 Unauthorized") {
@@ -592,7 +626,7 @@ fun TestLiveMultiProtocolServerHttpRtmpRtspAndRace(t: ^testing.Test) {
 	)
 	let authDesc = "DESCRIBE ${uri} RTSP/1.0\r\nCSeq: 3\r\nAuthorization: Digest username=\"admin\", realm=\"iot-media-hub\", nonce=\"${nonce}\", uri=\"${uri}\", response=\"${dig}\", qop=auth, nc=00000001, cnonce=\"cn1\"\r\n\r\n"
 	rBuf.Clear()
-	t.Assert(WriteAllTcp(var rtspConn, authDesc.Bytes()))
+	t.Assert(TestWriteAllTcp(var rtspConn, authDesc.Bytes()))
 	_ = rtspConn.Read(rBuf, 2048)
 	t.Assert(match String.FromBytes(rBuf.AsSlice()).IndexOf("200 OK") {
 		.Some(_) => true
@@ -601,7 +635,7 @@ fun TestLiveMultiProtocolServerHttpRtmpRtspAndRace(t: ^testing.Test) {
 
 	// Replay same nc=00000001 -> 401 replay_detected!
 	rBuf.Clear()
-	t.Assert(WriteAllTcp(var rtspConn, authDesc.Bytes()))
+	t.Assert(TestWriteAllTcp(var rtspConn, authDesc.Bytes()))
 	_ = rtspConn.Read(rBuf, 2048)
 	let repStr = String.FromBytes(rBuf.AsSlice())
 	t.Assert(match repStr.IndexOf("401 Unauthorized") {
@@ -1056,7 +1090,7 @@ fun TestConcurrentMultiClientServerUnderRace(t: ^testing.Test) {
 	let uri = "rtsp://127.0.0.1/demo"
 	let buf = List[U8].WithCapacity(2048)
 
-	t.Assert(WriteAllTcp(var rc, "DESCRIBE ${uri} RTSP/1.0\r\nCSeq: 1\r\n\r\n".Bytes()))
+	t.Assert(TestWriteAllTcp(var rc, "DESCRIBE ${uri} RTSP/1.0\r\nCSeq: 1\r\n\r\n".Bytes()))
 	_ = rc.Read(buf, 2048)
 	let ch = String.FromBytes(buf.AsSlice())
 	let nStart = match ch.IndexOf("nonce=\"") {
@@ -1097,7 +1131,7 @@ fun TestConcurrentMultiClientServerUnderRace(t: ^testing.Test) {
 		}
 		let req = "${m} ${uri} RTSP/1.0\r\nCSeq: ${mi + 2}\r\n${extra}Authorization: Digest username=\"admin\", realm=\"iot-media-hub\", nonce=\"${nonce}\", uri=\"${uri}\", response=\"${dig}\", qop=auth, nc=${nc}, cnonce=\"cn_race\"\r\n\r\n"
 		buf.Clear()
-		t.Assert(WriteAllTcp(var rc, req.Bytes()))
+		t.Assert(TestWriteAllTcp(var rc, req.Bytes()))
 		_ = rc.Read(buf, 2048)
 		t.Assert(match String.FromBytes(buf.AsSlice()).IndexOf("200 OK") {
 			.Some(_) => true

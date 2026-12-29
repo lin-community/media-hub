@@ -8,6 +8,8 @@ import rtsp
 import std.net
 import std.sync
 import std.time
+import iot_media_hub.core as hub_core
+import iot_media_hub.server
 
 /// Hard maximum UDP RTP datagram size accepted (16 KiB).
 pub const MAX_UDP_RTP_PACKET_BYTES: I64 = 16384
@@ -85,20 +87,24 @@ def RtpReceiverSession {
 	/// Ingests one raw UDP RTP datagram (validating SSRC, 16-bit seq wraparound, reorder window,
 	/// jitter, and H.264 single-NALU / FU-A reassembly). Returns `.Some((ptsMs, nalu))` when a
 	/// complete H.264 NALU is ready for `StreamRegistry`.
-	pub fun IngestRtpDatagram(var self, datagram: Slice[U8], arrival90k: I64) -> ?struct(U32, List[U8]) ! HubError {
+	pub fun IngestRtpDatagram(
+		var self,
+		datagram: Slice[U8],
+		arrival90k: I64,
+	) -> ?struct(U32, List[U8]) ! hub_core.HubError {
 		if datagram.Len() > MAX_UDP_RTP_PACKET_BYTES {
-			return .Err(NewHubError(.LimitExceeded, "iot-media-hub: RTP datagram exceeds 16 KiB"))
+			return .Err(hub_core.NewHubError(.LimitExceeded, "iot-media-hub: RTP datagram exceeds 16 KiB"))
 		}
 		let hdr = match rtsp.ParseRtpPacket(datagram) {
 			.Ok(h) => h
-			.Err(e) => return .Err(NewHubError(.InvalidPacket, e.message))
+			.Err(e) => return .Err(hub_core.NewHubError(.InvalidPacket, e.message))
 		}
 		let payload = match hdr.PayloadSlice(datagram) {
 			.Ok(p) => p
-			.Err(e) => return .Err(NewHubError(.InvalidPacket, e.message))
+			.Err(e) => return .Err(hub_core.NewHubError(.InvalidPacket, e.message))
 		}
 		if self.hasSsrc && hdr.ssrc != self.pinnedSsrc {
-			return .Err(NewHubError(.InvalidPacket, "iot-media-hub: unexpected RTP SSRC"))
+			return .Err(hub_core.NewHubError(.InvalidPacket, "iot-media-hub: unexpected RTP SSRC"))
 		}
 		if !self.hasSsrc {
 			self.pinnedSsrc = hdr.ssrc
@@ -174,7 +180,7 @@ def RtpReceiverSession {
 		// Case A: Single NALU packet (1..23)
 		if nalType >= 1u8 && nalType <= 23u8 {
 			if payload.Len() > rtsp.MAX_NALU_BYTES {
-				return .Err(NewHubError(.LimitExceeded, "iot-media-hub: RTP NALU exceeds MAX_NALU_BYTES"))
+				return .Err(hub_core.NewHubError(.LimitExceeded, "iot-media-hub: RTP NALU exceeds MAX_NALU_BYTES"))
 			}
 			self.fuActive = false
 			self.fuBuf.Clear()
@@ -187,7 +193,7 @@ def RtpReceiverSession {
 		// Case B: RFC 6184 FU-A fragmented NALU (type 28)
 		if nalType == rtsp.H264_NALU_FU_A {
 			if payload.Len() < 2 {
-				return .Err(NewHubError(.InvalidPacket, "iot-media-hub: truncated H.264 FU-A packet"))
+				return .Err(hub_core.NewHubError(.InvalidPacket, "iot-media-hub: truncated H.264 FU-A packet"))
 			}
 			let fuInd = payload[0]
 			let fuHdr = payload[1]
@@ -201,7 +207,7 @@ def RtpReceiverSession {
 				if frag.Len() > rtsp.MAX_NALU_BYTES - 1 {
 					self.fuActive = false
 					self.fuBuf.Clear()
-					return .Err(NewHubError(.LimitExceeded, "iot-media-hub: FU-A start exceeds MAX_NALU_BYTES"))
+					return .Err(hub_core.NewHubError(.LimitExceeded, "iot-media-hub: FU-A start exceeds MAX_NALU_BYTES"))
 				}
 				self.fuBuf.AppendSlice(frag)
 				self.fuActive = true
@@ -210,7 +216,7 @@ def RtpReceiverSession {
 				if rtsp.MAX_NALU_BYTES - self.fuBuf.Len() < frag.Len() {
 					self.fuActive = false
 					self.fuBuf.Clear()
-					return .Err(NewHubError(.LimitExceeded, "iot-media-hub: FU-A reassembly exceeds MAX_NALU_BYTES"))
+					return .Err(hub_core.NewHubError(.LimitExceeded, "iot-media-hub: FU-A reassembly exceeds MAX_NALU_BYTES"))
 				}
 				self.fuBuf.AppendSlice(frag)
 			} else {
@@ -229,10 +235,10 @@ def RtpReceiverSession {
 	}
 
 	/// Parses an inbound RFC 3550 RTCP Sender Report (`PT=200`) and captures its middle-32 NTP timestamp (`LSR`).
-	pub fun IngestRtcpSr(var self, datagram: Slice[U8]) -> rtsp.RtcpSr ! HubError {
+	pub fun IngestRtcpSr(var self, datagram: Slice[U8]) -> rtsp.RtcpSr ! hub_core.HubError {
 		let sr = match rtsp.ParseRtcpSr(datagram) {
 			.Ok(s) => s
-			.Err(e) => return .Err(NewHubError(.InvalidPacket, e.message))
+			.Err(e) => return .Err(hub_core.NewHubError(.InvalidPacket, e.message))
 		}
 		self.lastSrNtpMiddle32 = ((sr.ntpSec & 0xFFFFu32) << 16u32) | ((sr.ntpFrac >> 16u32) & 0xFFFFu32)
 		self.rtcpSrReceived += 1
@@ -313,26 +319,26 @@ def UdpRtpMediaReceiver {
 		rtcpListenAddr: String,
 		streamId: String,
 		expectedSsrc: U32,
-		hubState: ?^sync.RwLock[HubState],
-	) -> UdpRtpMediaReceiver ! HubError {
-		try ValidateStreamId(streamId)
+		hubState: ?^sync.RwLock[server.HubState],
+	) -> UdpRtpMediaReceiver ! hub_core.HubError {
+		try hub_core.ValidateStreamId(streamId)
 		let rtpSa = match net.SocketAddr.Parse(rtpListenAddr) {
 			.Some(a) => a
-			.None => return .Err(NewHubError(.InvalidConfig, "invalid RTP UDP listen addr"))
+			.None => return .Err(hub_core.NewHubError(.InvalidConfig, "invalid RTP UDP listen addr"))
 		}
 		let rtcpSa = match net.SocketAddr.Parse(rtcpListenAddr) {
 			.Some(a) => a
-			.None => return .Err(NewHubError(.InvalidConfig, "invalid RTCP UDP listen addr"))
+			.None => return .Err(hub_core.NewHubError(.InvalidConfig, "invalid RTCP UDP listen addr"))
 		}
 		var rtpSock = match net.UdpSocket.Bind(rtpSa) {
 			.Ok(s) => s
-			.Err(e) => return .Err(NewHubError(.ServerError, "RTP UDP bind failed: " + e.ToString()))
+			.Err(e) => return .Err(hub_core.NewHubError(.ServerError, "RTP UDP bind failed: " + e.ToString()))
 		}
 		var rtcpSock = match net.UdpSocket.Bind(rtcpSa) {
 			.Ok(s) => s
 			.Err(e) => {
 				rtpSock.Close()
-				return .Err(NewHubError(.ServerError, "RTCP UDP bind failed: " + e.ToString()))
+				return .Err(hub_core.NewHubError(.ServerError, "RTCP UDP bind failed: " + e.ToString()))
 			}
 		}
 		rtpSock.SetReadTimeout(time.Duration.FromMillis(100))
@@ -384,7 +390,7 @@ def UdpRtpMediaReceiver {
 						})
 						if let .Some(frame) = maybeFrame {
 							if let .Some(hs) = rHub {
-								_ = hs.WithWrite((hst: ^HubState) => {
+								_ = hs.WithWrite((hst: ^server.HubState) => {
 									_ = hst.registry.PublishNalu(rSid, frame.0, frame.1.AsSlice())
 									0
 								})

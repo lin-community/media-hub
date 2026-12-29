@@ -7,6 +7,8 @@ import mqtt
 import smart_mqtt
 import std.strings
 import std.sync
+import iot_media_hub.core
+import iot_media_hub.media
 
 /// Maximum retained control commands recorded from MQTT clients.
 pub const MAX_MQTT_CONTROL_LOG: I64 = 256
@@ -37,15 +39,15 @@ pub struct IotMqttHub {
 
 def IotMqttHub {
 	/// Constructs an embedded `smart-mqtt` broker listening on `listenAddr` (e.g. `"127.0.0.1:0"`).
-	pub fun New(listenAddr: String) -> IotMqttHub ! HubError {
+	pub fun New(listenAddr: String) -> IotMqttHub ! core.HubError {
 		IotMqttHub.NewWithConfig(listenAddr, IotMqttConfig{})
 	}
 
 	/// Constructs an embedded `smart-mqtt` broker with explicit anonymous/authentication settings.
 	/// Fails closed if `allowAnonymous == false` and `users` is empty.
-	pub fun NewWithConfig(listenAddr: String, cfg: IotMqttConfig) -> IotMqttHub ! HubError {
+	pub fun NewWithConfig(listenAddr: String, cfg: IotMqttConfig) -> IotMqttHub ! core.HubError {
 		if !cfg.allowAnonymous && cfg.users.Len() == 0 {
-			return .Err(NewHubError(.InvalidConfig, "mqtt auth required: provide users when allowAnonymous is false"))
+			return .Err(core.NewHubError(.InvalidConfig, "mqtt auth required: provide users when allowAnonymous is false"))
 		}
 		let opts = smart_mqtt.BrokerOptions{
 			listenAddr: listenAddr
@@ -55,7 +57,7 @@ def IotMqttHub {
 		}
 		match opts.Validate() {
 			.Ok(_) => {}
-			.Err(e) => return .Err(NewHubError(.InvalidConfig, e.ToString()))
+			.Err(e) => return .Err(core.NewHubError(.InvalidConfig, e.ToString()))
 		}
 		let cmdLog = box sync.RwLock[List[MqttControlCommand]].New(List[MqttControlCommand].New())
 		let logRef = cmdLog
@@ -84,10 +86,10 @@ def IotMqttHub {
 	}
 
 	/// Starts the embedded `smart-mqtt` TCP listener and returns the bound port.
-	pub fun Start(var self) -> U16 ! HubError {
+	pub fun Start(var self) -> U16 ! core.HubError {
 		match self.broker.Start() {
 			.Ok(_) => .Ok(self.broker.BoundPort())
-			.Err(e) => .Err(NewHubError(.ServerError, "smart-mqtt start failed: " + e.ToString()))
+			.Err(e) => .Err(core.NewHubError(.ServerError, "smart-mqtt start failed: " + e.ToString()))
 		}
 	}
 
@@ -105,33 +107,33 @@ def IotMqttHub {
 	}
 
 	/// Publishes an IoT sensor reading JSON payload to `iot/<deviceId>/telemetry`.
-	pub fun PublishTelemetry(self, deviceId: String, value: F64, tsMs: I64) -> Unit ! HubError {
-		try ValidateStreamId(deviceId)
+	pub fun PublishTelemetry(self, deviceId: String, value: F64, tsMs: I64) -> Unit ! core.HubError {
+		try core.ValidateStreamId(deviceId)
 		let topic = "iot/" + deviceId + "/telemetry"
-		let json = #"{"device":""# + EscapeJsonString(deviceId) + #"","value":"# + value.ToString() +
+		let json = #"{"device":""# + core.EscapeJsonString(deviceId) + #"","value":"# + value.ToString() +
 			#","tsMs":"# + tsMs.ToString() + "}"
 		let pay = List[U8].WithCapacity(json.Bytes().Len())
 		pay.AppendSlice(json.Bytes())
 		match self.broker.PublishLocal(topic, pay, false) {
 			.Ok(_) => .Ok(.())
-			.Err(e) => .Err(NewHubError(.IotFailed, "mqtt telemetry publish failed: " + e.ToString()))
+			.Err(e) => .Err(core.NewHubError(.IotFailed, "mqtt telemetry publish failed: " + e.ToString()))
 		}
 	}
 
 	/// Publishes an IoT threshold alarm (with linked GOP keyframe snapshot metadata) to `iot/<sensorId>/alarm`.
-	pub fun PublishAlarm(self, alarm: AlarmEvent) -> Unit ! HubError {
-		try ValidateStreamId(alarm.sensorId)
+	pub fun PublishAlarm(self, alarm: AlarmEvent) -> Unit ! core.HubError {
+		try core.ValidateStreamId(alarm.sensorId)
 		let topic = "iot/" + alarm.sensorId + "/alarm"
-		let json = #"{"sensor":""# + EscapeJsonString(alarm.sensorId) + #"","value":"# +
+		let json = #"{"sensor":""# + core.EscapeJsonString(alarm.sensorId) + #"","value":"# +
 			alarm.value.ToString() + #","threshold":"# + alarm.threshold.ToString() +
-			#","stream":""# + EscapeJsonString(alarm.linkedStreamId) + #"","snapshotBytes":"# +
+			#","stream":""# + core.EscapeJsonString(alarm.linkedStreamId) + #"","snapshotBytes":"# +
 			alarm.snapshotBytes.ToString() + #","snapshotHash":"# +
 			alarm.snapshotHash64.ToString() + "}"
 		let pay = List[U8].WithCapacity(json.Bytes().Len())
 		pay.AppendSlice(json.Bytes())
 		match self.broker.PublishLocal(topic, pay, true) {
 			.Ok(_) => .Ok(.())
-			.Err(e) => .Err(NewHubError(.IotFailed, "mqtt alarm publish failed: " + e.ToString()))
+			.Err(e) => .Err(core.NewHubError(.IotFailed, "mqtt alarm publish failed: " + e.ToString()))
 		}
 	}
 
@@ -144,8 +146,8 @@ def IotMqttHub {
 		tsMs: I64,
 		rtuFrame: Slice[U8],
 		scale: F64,
-		registry: StreamRegistry,
-	) -> F64 ! HubError {
+		registry: media.StreamRegistry,
+	) -> F64 ! core.HubError {
 		let prevAlarms = iot.alarms.Len()
 		let val = try iot.IngestModbusRtu(unitId, tsMs, rtuFrame, scale, registry)
 		let devId = "modbus-u" + (unitId as I64).ToString()

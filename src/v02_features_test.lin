@@ -8,6 +8,24 @@ import std.testing
 import std.time
 import tls
 
+fun TestReadExactTls(var stream: tls.TlsStream, need: I64, dst: List[U8]) -> Bool {
+	dst.Clear()
+	for dst.Len() < need {
+		let rem = need - dst.Len()
+		let want = if rem > 4096 { 4096 } else { rem }
+		match stream.Read(want) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 {
+					return false
+				}
+				dst.AppendSlice(chunk.AsSlice())
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
 @Test
 fun TestV02PlayableHlsMpegTsMuxValidationAndTraversalGuard(t: ^testing.Test) {
 	// 1. ValidateTsSegmentFileName strictly allows seg_<digits>.ts and blocks traversal
@@ -761,7 +779,7 @@ fun TestV02HttpsHlsFlvAndRtmpsTls13MtlsTermination(t: ^testing.Test) {
 	}
 	t.Assert(rtmpsStream.WriteAll(c0c1).IsOk())
 	let s0s1s2 = List[U8].WithCapacity(1 + rtsp.RTMP_HANDSHAKE_LEN * 2)
-	t.Assert(ReadExactTls(var rtmpsStream, 1 + rtsp.RTMP_HANDSHAKE_LEN * 2, s0s1s2))
+	t.Assert(TestReadExactTls(var rtmpsStream, 1 + rtsp.RTMP_HANDSHAKE_LEN * 2, s0s1s2))
 	let c2 = List[U8].WithCapacity(rtsp.RTMP_HANDSHAKE_LEN)
 	c2.AppendSlice(s0s1s2.AsSlice()[1..1 + rtsp.RTMP_HANDSHAKE_LEN])
 	t.Assert(rtmpsStream.WriteAll(c2).IsOk())

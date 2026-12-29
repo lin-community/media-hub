@@ -4,6 +4,7 @@
 import lin_link
 import loom_ui
 import std.strings
+import iot_media_hub.core
 
 /// Co-hosting stream IDs over `lin-link` `MuxSession`.
 pub const COHOST_STREAM_MEDIA: U16 = 1u16
@@ -34,32 +35,36 @@ pub struct CoHostFecLink {
 
 def CoHostFecLink {
 	/// Creates a deterministic paired co-host E2EE + RS(10, 4) FEC link from two 32-byte seeds.
-	pub fun NewPaired(hostSeed: Array[U8, 32], guestSeed: Array[U8, 32], salt: Slice[U8]) -> CoHostFecLink ! HubError {
+	pub fun NewPaired(
+		hostSeed: Array[U8, 32],
+		guestSeed: Array[U8, 32],
+		salt: Slice[U8],
+	) -> CoHostFecLink ! core.HubError {
 		let localKp = lin_link.KeyPair.FromSeed(hostSeed)
 		let remoteKp = lin_link.KeyPair.FromSeed(guestSeed)
 		let hostKeys = match lin_link.DeriveSessionKeys(localKp.secret, remoteKp.public, true, salt) {
 			.Ok(k) => k
-			.Err(e) => return .Err(NewHubError(.LinkFailed, e.message))
+			.Err(e) => return .Err(core.NewHubError(.LinkFailed, e.message))
 		}
 		let guestKeys = match lin_link.DeriveSessionKeys(remoteKp.secret, localKp.public, false, salt) {
 			.Ok(k) => k
-			.Err(e) => return .Err(NewHubError(.LinkFailed, e.message))
+			.Err(e) => return .Err(core.NewHubError(.LinkFailed, e.message))
 		}
 		let hostCipher = match lin_link.LinkCipher.New(hostKeys) {
 			.Ok(c) => c
-			.Err(e) => return .Err(NewHubError(.LinkFailed, e.message))
+			.Err(e) => return .Err(core.NewHubError(.LinkFailed, e.message))
 		}
 		let guestCipher = match lin_link.LinkCipher.New(guestKeys) {
 			.Ok(c) => c
-			.Err(e) => return .Err(NewHubError(.LinkFailed, e.message))
+			.Err(e) => return .Err(core.NewHubError(.LinkFailed, e.message))
 		}
 		let senderMux = match lin_link.MuxSession.New(hostCipher, 64, 4) {
 			.Ok(m) => m
-			.Err(e) => return .Err(NewHubError(.LinkFailed, e.message))
+			.Err(e) => return .Err(core.NewHubError(.LinkFailed, e.message))
 		}
 		let receiverMux = match lin_link.MuxSession.New(guestCipher, 64, 4) {
 			.Ok(m) => m
-			.Err(e) => return .Err(NewHubError(.LinkFailed, e.message))
+			.Err(e) => return .Err(core.NewHubError(.LinkFailed, e.message))
 		}
 		senderMux.OpenStream(COHOST_STREAM_MEDIA)
 		senderMux.OpenStream(COHOST_STREAM_CONTROL)
@@ -69,11 +74,11 @@ def CoHostFecLink {
 		let fecCfg = lin_link.FecConfig{ dataShards: 10; parityShards: 4; maxActiveGroups: 64 }
 		let fecSender = match lin_link.FecSender.New(fecCfg) {
 			.Ok(s) => s
-			.Err(e) => return .Err(NewHubError(.LinkFailed, e.message))
+			.Err(e) => return .Err(core.NewHubError(.LinkFailed, e.message))
 		}
 		let fecReceiver = match lin_link.FecReceiver.New(64) {
 			.Ok(r) => r
-			.Err(e) => return .Err(NewHubError(.LinkFailed, e.message))
+			.Err(e) => return .Err(core.NewHubError(.LinkFailed, e.message))
 		}
 
 		let sealScratch = List[List[U8]].WithCapacity(10)
@@ -98,9 +103,9 @@ def CoHostFecLink {
 
 	/// Encrypts a batch of 10 media frames via `MuxSession` (AES-256-GCM) and encodes 4 RS parity
 	/// packets (`10 + 4 = 14` wire packets) capable of surviving up to 4 packet drops (~28.5% / >=15% loss).
-	pub fun SealBatch(var self, streamId: U16, frames: Slice[Slice[U8]]) -> List[List[U8]] ! HubError {
+	pub fun SealBatch(var self, streamId: U16, frames: Slice[Slice[U8]]) -> List[List[U8]] ! core.HubError {
 		if frames.Len() != 10 {
-			return .Err(NewHubError(.InvalidConfig, "iot-media-hub: RS(10,4) co-host batch requires 10 frames"))
+			return .Err(core.NewHubError(.InvalidConfig, "iot-media-hub: RS(10,4) co-host batch requires 10 frames"))
 		}
 		self.viewScratch.Clear()
 		var i: I64 = 0
@@ -109,14 +114,14 @@ def CoHostFecLink {
 			wire.Clear()
 			_ = match self.senderMux.SendStreamFrame(streamId, frames[i], wire) {
 				.Ok(seq) => seq
-				.Err(e) => return .Err(NewHubError(.LinkFailed, e.message))
+				.Err(e) => return .Err(core.NewHubError(.LinkFailed, e.message))
 			}
 			self.viewScratch.Push(wire.AsSlice())
 			i += 1
 		}
 		let fecPkts = match self.fecSender.EncodeGroup(self.viewScratch.AsSlice()) {
 			.Ok(p) => p
-			.Err(e) => return .Err(NewHubError(.LinkFailed, e.message))
+			.Err(e) => return .Err(core.NewHubError(.LinkFailed, e.message))
 		}
 		let out = List[List[U8]].WithCapacity(fecPkts.Len())
 		var k: I64 = 0
@@ -131,13 +136,13 @@ def CoHostFecLink {
 	/// Feeds possibly lossy and reordered FEC wire packets, recovers missing encrypted frames via
 	/// Reed-Solomon, decrypts via `receiverMux` (AES-256-GCM + replay protection), and returns
 	/// the recovered plaintext frames in exact order.
-	pub fun ReceiveBatch(var self, streamId: U16, receivedWire: List[List[U8]]) -> List[List[U8]] ! HubError {
+	pub fun ReceiveBatch(var self, streamId: U16, receivedWire: List[List[U8]]) -> List[List[U8]] ! core.HubError {
 		let recovered = List[List[U8]].WithCapacity(10)
 		var i: I64 = 0
 		for i < receivedWire.Len() {
 			let maybeGroup = match self.fecReceiver.PushPacket(receivedWire[i].AsSlice()) {
 				.Ok(g) => g
-				.Err(e) => return .Err(NewHubError(.LinkFailed, e.message))
+				.Err(e) => return .Err(core.NewHubError(.LinkFailed, e.message))
 			}
 			match maybeGroup {
 				.Some(encryptedFrames) => {
@@ -146,7 +151,7 @@ def CoHostFecLink {
 					for j < encryptedFrames.Len() {
 						_ = match self.receiverMux.ReceiveWireFrame(encryptedFrames[j].AsSlice()) {
 							.Ok(sid) => sid
-							.Err(e) => return .Err(NewHubError(.LinkFailed, e.message))
+							.Err(e) => return .Err(core.NewHubError(.LinkFailed, e.message))
 						}
 						match self.receiverMux.PopStreamMessage(streamId) {
 							.Some(plain) => recovered.Push(plain)
@@ -224,15 +229,15 @@ def DanmakuHub {
 
 	/// Submits a danmaku message from `user` at `nowMs`. Returns `.RateLimited` (`429`) when
 	/// the user's token bucket is exhausted.
-	pub fun Post(var self, streamId: String, user: String, text: String, nowMs: I64) -> DanmakuMsg ! HubError {
-		try ValidateStreamId(streamId)
+	pub fun Post(var self, streamId: String, user: String, text: String, nowMs: I64) -> DanmakuMsg ! core.HubError {
+		try core.ValidateStreamId(streamId)
 		let ub = user.Bytes()
 		let tb = text.Bytes()
 		if ub.Len() < 1 || ub.Len() > 64 {
-			return .Err(NewHubError(.InvalidPacket, "iot-media-hub: danmaku user must be 1..64 bytes"))
+			return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: danmaku user must be 1..64 bytes"))
 		}
 		if tb.Len() < 1 || tb.Len() > MAX_DANMAKU_TEXT_BYTES {
-			return .Err(NewHubError(.LimitExceeded, "iot-media-hub: danmaku text must be 1..256 bytes"))
+			return .Err(core.NewHubError(.LimitExceeded, "iot-media-hub: danmaku text must be 1..256 bytes"))
 		}
 
 		// Locate or allocate bounded per-user token bucket
@@ -276,7 +281,7 @@ def DanmakuHub {
 		if b.tokens < 1 {
 			self.buckets[bIdx] = b
 			self.rejectedFloodCount += 1
-			return .Err(NewHubError(.RateLimited, "iot-media-hub: danmaku rate limit exceeded (429)"))
+			return .Err(core.NewHubError(.RateLimited, "iot-media-hub: danmaku rate limit exceeded (429)"))
 		}
 		b.tokens -= 1
 		self.buckets[bIdx] = b

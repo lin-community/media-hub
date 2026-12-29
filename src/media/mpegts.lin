@@ -3,6 +3,7 @@
 
 import rtsp
 import std.strings
+import iot_media_hub.core
 
 /// Standard MPEG-TS packet length in bytes.
 pub const TS_PACKET_SIZE: I64 = 188
@@ -55,7 +56,7 @@ pub fun ValidateTsSegmentFileName(fileName: String) -> ?I64 {
 		return .None
 	}
 	let numStr = String.FromBytes(bs[4..bs.Len() - 3])
-	match ParseU64Dec(numStr) {
+	match core.ParseU64Dec(numStr) {
 		.Some(v) => if v <= 999_999_999_999u64 {
 			.Some(v as I64)
 		} else {
@@ -66,7 +67,7 @@ pub fun ValidateTsSegmentFileName(fileName: String) -> ?I64 {
 }
 
 /// Encodes a 33-bit 90 kHz timestamp into 5 ISO/IEC 13818-1 PES PTS/DTS bytes with `prefixBits` (`0x20`/`0x30`/`0x10`).
-fun AppendPesTimestamp(dst: List[U8], prefixBits: U8, ts90k: U64) {
+internal fun AppendPesTimestamp(dst: List[U8], prefixBits: U8, ts90k: U64) {
 	let t = ts90k & 0x1FFFFFFFFu64
 	let b0 = prefixBits | (((t >> 29u64) & 0x0Eu64) as U8) | 0x01u8
 	let b1 = ((t >> 22u64) & 0xFFu64) as U8
@@ -278,12 +279,12 @@ def MpegTsMuxer {
 		isKeyFrame: Bool,
 		annexB: Slice[U8],
 		out: List[U8],
-	) -> Unit ! HubError {
+	) -> Unit ! core.HubError {
 		if annexB.Len() == 0 {
 			return .Ok(.())
 		}
 		if out.Len() > MAX_TS_SEGMENT_BYTES - annexB.Len() - 1024 {
-			return .Err(NewHubError(.LimitExceeded, "iot-media-hub: MPEG-TS segment exceeds 8 MiB limit"))
+			return .Err(core.NewHubError(.LimitExceeded, "iot-media-hub: MPEG-TS segment exceeds 8 MiB limit"))
 		}
 		let pes = List[U8].WithCapacity(19 + annexB.Len())
 		pes.Push(0x00u8)
@@ -305,13 +306,13 @@ def MpegTsMuxer {
 	}
 
 	/// Wraps an AAC ADTS frame in a PES packet (`0xC0`, 90 kHz PTS) and emits 188-byte TS packets.
-	pub fun WriteAudioAdts(var self, pts90k: U64, adts: Slice[U8], out: List[U8]) -> Unit ! HubError {
+	pub fun WriteAudioAdts(var self, pts90k: U64, adts: Slice[U8], out: List[U8]) -> Unit ! core.HubError {
 		if adts.Len() == 0 {
 			return .Ok(.())
 		}
 		let pesPayloadLen = 8 + adts.Len()
 		if pesPayloadLen > 65535 {
-			return .Err(NewHubError(.InvalidPacket, "iot-media-hub: AAC PES payload exceeds 64 KiB"))
+			return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: AAC PES payload exceeds 64 KiB"))
 		}
 		let pes = List[U8].WithCapacity(6 + pesPayloadLen)
 		pes.Push(0x00u8)
@@ -345,7 +346,11 @@ fun AppendAnnexBNalu(dst: List[U8], nalu: Slice[U8]) {
 
 /// Muxes SPS/PPS + GOP H.264 frames into a complete self-contained playable MPEG-TS `.ts` segment
 /// (PAT + PMT + 90 kHz PTS/DTS video PES packets, exact multiple of 188 bytes).
-pub fun MuxGopToMpegTsSegment(sps: Slice[U8], pps: Slice[U8], frames: Slice[rtsp.GopFrame]) -> List[U8] ! HubError {
+pub fun MuxGopToMpegTsSegment(
+	sps: Slice[U8],
+	pps: Slice[U8],
+	frames: Slice[rtsp.GopFrame],
+) -> List[U8] ! core.HubError {
 	var mux = MpegTsMuxer.New()
 	let out = List[U8].WithCapacity(TS_PACKET_SIZE * (4 + frames.Len() * 2))
 	mux.WritePat(out)
