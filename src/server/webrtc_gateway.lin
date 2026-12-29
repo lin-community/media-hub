@@ -1,0 +1,141 @@
+//! Live UDP loopback/production WebRTC-Lite media plane gateway (`STUN/ICE-Lite + DTLS + SRTP/SRTCP + SFU`)
+//! bound on `std.net.UdpSocket`, wired directly into `HubState.webrtc` and `HubState.registry`.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import std.net
+import std.sync
+import std.time
+import webrtc_lite
+import iot_media_hub.core as hub_core
+import iot_media_hub.webrtc as hub_webrtc
+
+/// Hard bound for inbound WebRTC UDP datagrams (STUN/DTLS/SRTP/SRTCP).
+pub const MAX_WEBRTC_UDP_BYTES: I64 = 4096
+
+/// Converts `std.net.SocketAddr` into `webrtc_lite.StunAddr`.
+pub fun SocketAddrToStunAddr(sa: net.SocketAddr) -> webrtc_lite.StunAddr {
+	match sa.ip {
+		.V4(octets) => .V4(octets, sa.port)
+		.V6(octets) => .V6(octets, sa.port)
+	}
+}
+
+/// Converts `webrtc_lite.StunAddr` back into `std.net.SocketAddr`.
+pub fun StunAddrToSocketAddr(sa: webrtc_lite.StunAddr) -> net.SocketAddr {
+	match sa {
+		.V4(octets, port) => net.SocketAddr.New(.V4(octets), port)
+		.V6(octets, port) => net.SocketAddr.New(.V6(octets), port)
+	}
+}
+
+/// Concurrent UDP ICE-Lite / DTLS / SRTP media plane server feeding `HubState.webrtc` SFU fanout
+/// to WHEP subscribers and bridging WHIP H.264 media simultaneously into `HubState.registry`.
+pub struct HubWebRtcUdpGateway {
+	pub listenAddr: String
+	pub stunAddr: webrtc_lite.StunAddr
+	sock: net.UdpSocket
+	stopped: ^atomic.Bool
+	state: ^sync.RwLock[HubState]
+}
+
+def HubWebRtcUdpGateway {
+	/// Binds a real UDP socket (`listenAddr`, e.g. `"127.0.0.1:0"`), updates `HubState.webrtc`'s
+	/// advertised ICE candidate address to the bound port, and starts the media demux/fanout loop.
+	pub fun Start(listenAddr: String, state: ^sync.RwLock[HubState]) -> HubWebRtcUdpGateway ! hub_core.HubError {
+		let sa = match net.SocketAddr.Parse(listenAddr) {
+			.Some(a) => a
+			.None => return .Err(hub_core.NewHubError(.InvalidConfig, "invalid WebRTC UDP listen addr"))
+		}
+		var sock = match net.UdpSocket.Bind(sa) {
+			.Ok(s) => s
+			.Err(e) => return .Err(hub_core.NewHubError(.ServerError, "WebRTC UDP bind failed: " + e.ToString()))
+		}
+		sock.SetReadTimeout(time.Duration.FromMillis(80))
+		let boundSa = match sock.LocalAddr() {
+			.Ok(a) => a
+			.Err(_) => sa
+		}
+		let stunAddr = SocketAddrToStunAddr(boundSa)
+		_ = state.WithWrite((st: ^HubState) => {
+			st.webrtc.SetIceAddr(stunAddr)
+			0
+		})
+		let stopped = box atomic.Bool.New(false)
+		let gw = HubWebRtcUdpGateway{
+			listenAddr: boundSa.ToString()
+			stunAddr: stunAddr
+			sock: sock
+			stopped: stopped
+			state: state
+		}
+
+		let uSock = sock
+		let uStop = stopped
+		let uState = state
+		_ = spawn {
+			var s = uSock
+			let rx = List[U8].WithCapacity(2048)
+			for !uStop.Load() {
+				rx.Clear()
+				match s.RecvFrom(rx, MAX_WEBRTC_UDP_BYTES) {
+					.Ok(meta) => {
+						if meta.n <= 0 {
+							continue
+						}
+						let pktSlice = rx.AsSlice()[0..meta.n]
+						let peerStun = SocketAddrToStunAddr(meta.from)
+						let dispatch = uState.WithWrite[struct(List[List[U8]], List[struct(net.SocketAddr, List[U8])])]((st: ^HubState) => {
+							let replies: List[List[U8]] = []
+							let forwards: List[struct(net.SocketAddr, List[U8])] = []
+							match st.webrtc.ProcessUdpByPeer(pktSlice, peerStun, var st.registry) {
+								.Ok(out) => {
+									var ri: I64 = 0
+									for ri < out.repliesToSender.Len() {
+										replies.Push(out.repliesToSender[ri])
+										ri += 1
+									}
+									var fi: I64 = 0
+									for fi < out.sfuFanout.Len() {
+										let fo = out.sfuFanout[fi]
+										if let .Some(subPeer) = st.webrtc.SessionPeerAddr(fo.subscriberId) {
+											forwards.Push(.(StunAddrToSocketAddr(subPeer), fo.srtpPacket))
+										}
+										fi += 1
+									}
+								}
+								.Err(_) => {}
+							}
+							.(replies, forwards)
+						})
+						var ri: I64 = 0
+						for ri < dispatch.0.Len() {
+							_ = s.SendTo(dispatch.0[ri].AsSlice(), meta.from)
+							ri += 1
+						}
+						var fi: I64 = 0
+						for fi < dispatch.1.Len() {
+							_ = s.SendTo(dispatch.1[fi].1.AsSlice(), dispatch.1[fi].0)
+							fi += 1
+						}
+					}
+					.Err(_) => {}
+				}
+			}
+		}
+
+		.Ok(gw)
+	}
+
+	/// Returns current WebRTC WHIP/WHEP session and SFU fanout telemetry.
+	pub fun Stats(self) -> hub_webrtc.WebRtcHubStats {
+		self.state.WithRead((st: ^HubState) => st.webrtc.Stats())
+	}
+
+	/// Stops the UDP media gateway cleanly.
+	pub fun Stop(var self) {
+		self.stopped.Store(true)
+		self.sock.Close()
+	}
+}

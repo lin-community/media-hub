@@ -154,3 +154,50 @@ fun BenchIotModbusTsdbIngest(b: ^testing.Bench) {
 		b.Keep(v)
 	}
 }
+
+@Bench
+fun BenchV03Gb28181MpegPsDemux(b: ^testing.Bench) {
+	let sc: Array[U8, 4] = [0x00u8, 0x00u8, 0x00u8, 0x01u8]
+	let idr = List[U8].WithCapacity(1028)
+	idr.AppendSlice(sc.AsSlice())
+	idr.Push(0x65u8)
+	var i: I64 = 1
+	for i < 1024 {
+		idr.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	let ps = BuildMpegPsVideoPack(500u32, idr.AsSlice())
+	let psSl = ps.AsSlice()
+	b.SetBytes(psSl.Len())
+	b.Iter { =>
+		let frames = match DemuxMpegPs(psSl) {
+			.Ok(f) => f
+			.Err(_) => panic "ps demux failed"
+		}
+		b.Keep(frames.Len())
+	}
+}
+
+@Bench
+fun BenchV03ZeroCdnStudioConsoleRender(b: ^testing.Bench) {
+	var reg = StreamRegistry.New()
+	let idr: Array[U8, 8] = [0x65u8, 0x88u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+	_ = reg.PublishNalu("bench_cam", 33u32, idr.AsSlice())
+	let dm = DanmakuHub.New(3, 5000)
+	let cams: List[RegisteredCamera] = []
+	let alarms: List[AlarmEvent] = []
+	let sum = TelemetrySummary{
+		totalPoints: 64
+		lastValue: 26.5
+		minValue: 21.0
+		maxValue: 32.0
+		avgValue: 25.4
+		compressionRatio: 3.2
+		alarmCount: 0
+	}
+	let nonce = GenerateStudioCspNonce()
+	b.Iter { =>
+		let html = RenderStudioDashboardHtmlWithNonce(nonce, reg, dm, cams.AsSlice(), sum, alarms.AsSlice())
+		b.Keep(html.Bytes().Len())
+	}
+}

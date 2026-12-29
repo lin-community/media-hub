@@ -1,33 +1,24 @@
-//! GB/T 28181 MPEG-PS (ISO/IEC 13818-1 Program Stream) demuxer and SIP session state machine
-//! (`REGISTER` with Digest `nc` anti-replay, `MESSAGE` Keepalive, `INVITE`/`ACK`/`BYE`) wired
-//! directly into `StreamRegistry`.
+//! GB/T 28181-2016/2022 signaling and MPEG-PS/RTP media bridge powered by `lin-community/gb28181`.
+//!
+//! Wires `gb28181.GbServer` (SIP Register/Digest-SM3/SHA-256/MD5 with monotonic `nc` anti-replay,
+//! Keepalive, Catalog, PTZ, INVITE/ACK/BYE) and `gb28181.PsDemuxer` / `Rfc4571Framer` directly
+//! into `iot-media-hub`'s `StreamRegistry`.
 
-import rtsp
+import gb28181
 import std.strings
 import iot_media_hub.core
 import iot_media_hub.iot
 import iot_media_hub.media
 
 /// Hard limits for untrusted GB/T 28181 MPEG-PS buffers.
-pub const MAX_MPEG_PS_BYTES: I64 = 4_194_304
+pub const MAX_MPEG_PS_BYTES: I64 = gb28181.MAX_ES_FRAME_BYTES
 pub const MAX_MPEG_PS_PACKETS: I64 = 4096
 
-/// Single elementary frame extracted from an MPEG-PS stream (H.264 NALU or AAC audio payload).
+/// Single elementary frame extracted from an MPEG-PS stream (H.264 NALU or AAC/G.711 audio payload).
 pub struct DemuxedPsFrame {
 	pub isVideo: Bool
 	pub ptsMs: U32
 	pub data: List[U8]
-}
-
-/// Parses a 5-byte ISO/IEC 13818-1 PES PTS field into a 33-bit 90 kHz timestamp.
-fun ParsePesPts90k(buf: Slice[U8], off: I64) -> U64 {
-	let b0 = buf[off] as U64
-	let b1 = buf[off + 1] as U64
-	let b2 = buf[off + 2] as U64
-	let b3 = buf[off + 3] as U64
-	let b4 = buf[off + 4] as U64
-	(((b0 >> 1u64) & 0x07u64) << 30u64) | (b1 << 22u64) | (((b2 >> 1u64) & 0x7Fu64) << 15u64) |
-		(b3 << 7u64) | ((b4 >> 1u64) & 0x7Fu64)
 }
 
 /// Splits an Annex-B byte stream (`00 00 01` or `00 00 00 01`) into raw H.264 NAL units.
@@ -63,118 +54,76 @@ pub fun SplitAnnexBNalus(data: Slice[U8]) -> List[List[U8]] {
 	out
 }
 
-/// Strictly demultiplexes a GB/T 28181 MPEG-PS byte stream (Pack `0xBA`, System `0xBB`, PSM `0xBC`,
-/// Video PES `0xE0..0xEF`, Audio PES `0xC0..0xDF`) with overflow-safe bounds checks and extracts
-/// H.264 NAL units / AAC audio frames.
+fun MapGbErr(e: gb28181.GbError) -> core.HubError {
+	match e.kind {
+		.LimitExceeded => core.NewHubError(.LimitExceeded, e.ToString())
+		.HeaderInjection => core.NewHubError(.HeaderInjection, e.ToString())
+		.AuthFailed => core.NewHubError(.AuthFailed, e.ToString())
+		.ReplayDetected => core.NewHubError(.ReplayDetected, e.ToString())
+		.NonceExpired => core.NewHubError(.AuthFailed, e.ToString())
+		.InvalidXml => core.NewHubError(.IotFailed, e.ToString())
+		_ => core.NewHubError(.InvalidPacket, e.ToString())
+	}
+}
+
+fun AppendElementaryToDemuxed(frames: List[gb28181.ElementaryFrame], out: List[DemuxedPsFrame]) {
+	var i: I64 = 0
+	for i < frames.Len() {
+		let ef = frames[i]
+		let isVideo = ef.streamId >= 0xE0u8 && ef.streamId <= 0xEFu8
+		let ptsMs = (ef.pts / 90u64) as U32
+		if isVideo {
+			let nalus = SplitAnnexBNalus(ef.data.AsSlice())
+			if nalus.Len() > 0 {
+				var ni: I64 = 0
+				for ni < nalus.Len() {
+					out.Push(DemuxedPsFrame{ isVideo: true; ptsMs: ptsMs; data: nalus[ni] })
+					ni += 1
+				}
+			} else if ef.data.Len() > 0 {
+				let raw = List[U8].WithCapacity(ef.data.Len())
+				raw.AppendSlice(ef.data.AsSlice())
+				out.Push(DemuxedPsFrame{ isVideo: true; ptsMs: ptsMs; data: raw })
+			}
+		} else if ef.data.Len() > 0 {
+			let raw = List[U8].WithCapacity(ef.data.Len())
+			raw.AppendSlice(ef.data.AsSlice())
+			out.Push(DemuxedPsFrame{ isVideo: false; ptsMs: ptsMs; data: raw })
+		}
+		i += 1
+	}
+}
+
+/// Strictly demultiplexes a GB/T 28181 MPEG-PS byte stream via `gb28181.PsDemuxer`
+/// (Pack `0xBA`, System `0xBB`, PSM `0xBC`, Video PES `0xE0..0xEF`, Audio PES `0xC0..0xDF`)
+/// and extracts H.264 NAL units / audio elementary frames.
 pub fun DemuxMpegPs(psBuf: Slice[U8]) -> List[DemuxedPsFrame] ! core.HubError {
 	let n = psBuf.Len()
 	if n > MAX_MPEG_PS_BYTES {
 		return .Err(core.NewHubError(.LimitExceeded, "iot-media-hub: MPEG-PS payload exceeds 4 MiB"))
 	}
-	let out: List[DemuxedPsFrame] = []
-	var off: I64 = 0
-	var pkts: I64 = 0
-	var lastPtsMs: U32 = 0u32
-
-	for core.HasBytes(n, off, 4) {
-		// Scan to next MPEG start code `00 00 01 XX`
-		if psBuf[off] != 0x00u8 || psBuf[off + 1] != 0x00u8 || psBuf[off + 2] != 0x01u8 {
-			off += 1
-			continue
-		}
-		pkts += 1
-		if pkts > MAX_MPEG_PS_PACKETS {
-			return .Err(core.NewHubError(.LimitExceeded, "iot-media-hub: MPEG-PS packet count limit exceeded"))
-		}
-		let code = psBuf[off + 3]
-
-		// 1. Pack Header (`0x000001BA`, minimum 14 bytes + stuffing)
-		if code == 0xBAu8 {
-			if !core.HasBytes(n, off, 14) {
-				return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: truncated MPEG-PS pack header"))
-			}
-			let stuffing = (psBuf[off + 13] & 0x07u8) as I64
-			if !core.HasBytes(n, off + 14, stuffing) {
-				return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: truncated MPEG-PS pack stuffing"))
-			}
-			off += 14 + stuffing
-			continue
-		}
-
-		// 2. Program End (`0x000001B9`)
-		if code == 0xB9u8 {
-			break
-		}
-
-		// 3. System Header (`0xBB`), Program Stream Map (`0xBC`), Padding (`0xBE`), Private (`0xBF`/`0xBD`)
-		if code == 0xBBu8 || code == 0xBCu8 || code == 0xBEu8 || code == 0xBFu8 || code == 0xBDu8 {
-			if !core.HasBytes(n, off, 6) {
-				return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: truncated MPEG-PS system/PSM header"))
-			}
-			let segLen = ((psBuf[off + 4] as I64) << 8) | (psBuf[off + 5] as I64)
-			if !core.HasBytes(n, off + 6, segLen) {
-				return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: MPEG-PS system/PSM length out of bounds"))
-			}
-			off += 6 + segLen
-			continue
-		}
-
-		// 4. Video PES (`0xE0..0xEF`) or Audio PES (`0xC0..0xDF`)
-		let isVideo = code >= 0xE0u8 && code <= 0xEFu8
-		let isAudio = code >= 0xC0u8 && code <= 0xDFu8
-		if isVideo || isAudio {
-			if !core.HasBytes(n, off, 9) {
-				return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: truncated MPEG-PS PES header"))
-			}
-			let pesLen = ((psBuf[off + 4] as I64) << 8) | (psBuf[off + 5] as I64)
-			if pesLen < 3 || !core.HasBytes(n, off + 6, pesLen) {
-				return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: MPEG-PS PES length out of bounds"))
-			}
-			let flags2 = psBuf[off + 7]
-			let hdrDataLen = psBuf[off + 8] as I64
-			if pesLen - 3 < hdrDataLen {
-				return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: MPEG-PS PES header_data_length exceeds PES"))
-			}
-			var ptsMs = lastPtsMs
-			if (flags2 & 0x80u8) != 0u8 && hdrDataLen >= 5 {
-				let pts90k = ParsePesPts90k(psBuf, off + 9)
-				ptsMs = (pts90k / 90u64) as U32
-				lastPtsMs = ptsMs
-			}
-			let payStart = off + 9 + hdrDataLen
-			let payLen = off + 6 + pesLen - payStart
-			if payLen > 0 {
-				let paySlice = psBuf[payStart..payStart + payLen]
-				if isVideo {
-					let nalus = SplitAnnexBNalus(paySlice)
-					if nalus.Len() > 0 {
-						var ni: I64 = 0
-						for ni < nalus.Len() {
-							out.Push(DemuxedPsFrame{ isVideo: true; ptsMs: ptsMs; data: nalus[ni] })
-							ni += 1
-						}
-					} else {
-						let raw = List[U8].WithCapacity(payLen)
-						raw.AppendSlice(paySlice)
-						out.Push(DemuxedPsFrame{ isVideo: true; ptsMs: ptsMs; data: raw })
-					}
-				} else {
-					let raw = List[U8].WithCapacity(payLen)
-					raw.AppendSlice(paySlice)
-					out.Push(DemuxedPsFrame{ isVideo: false; ptsMs: ptsMs; data: raw })
-				}
-			}
-			off += 6 + pesLen
-			continue
-		}
-
-		// Unknown start code: advance past 3-byte prefix safely.
-		off += 3
+	if n == 0 {
+		return .Ok([])
 	}
+	var demuxer = gb28181.PsDemuxer.New()
+	let esFrames: List[gb28181.ElementaryFrame] = []
+	match demuxer.FeedPsBytes(psBuf, esFrames) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapGbErr(e))
+	}
+	match demuxer.Flush(esFrames) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapGbErr(e))
+	}
+	if esFrames.Len() == 0 {
+		return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: truncated or empty MPEG-PS stream"))
+	}
+	let out: List[DemuxedPsFrame] = []
+	AppendElementaryToDemuxed(esFrames, out)
 	.Ok(out)
 }
 
-/// Demuxes a GB/T 28181 MPEG-PS packet and publishes all extracted H.264 NALUs into `registry`.
+/// Demuxes a GB/T 28181 MPEG-PS buffer via `gb28181.PsDemuxer` and publishes all extracted H.264 NALUs into `registry`.
 pub fun IngestMpegPsToStream(
 	psBuf: Slice[U8],
 	streamId: String,
@@ -194,41 +143,121 @@ pub fun IngestMpegPsToStream(
 	.Ok(pushed)
 }
 
-/// Builds a minimal compliant MPEG-PS pack carrying an H.264 Annex-B video PES (useful for encoders & tests).
+/// Builds a compliant GB/T 28181 MPEG-PS video pack via `gb28181.MuxElementaryToPs`.
 pub fun BuildMpegPsVideoPack(ptsMs: U32, annexB: Slice[U8]) -> List[U8] {
-	let pesPayloadLen = 8 + annexB.Len()
-	let out = List[U8].WithCapacity(14 + 6 + pesPayloadLen)
-	// Pack Header (0x000001BA, 14 bytes, 0 stuffing)
-	out.Push(0x00u8)
-	out.Push(0x00u8)
-	out.Push(0x01u8)
-	out.Push(0xBAu8)
-	out.Push(0x44u8)
-	out.Push(0x00u8)
-	out.Push(0x04u8)
-	out.Push(0x00u8)
-	out.Push(0x04u8)
-	out.Push(0x01u8)
-	out.Push(0x01u8)
-	out.Push(0x89u8)
-	out.Push(0xC3u8)
-	out.Push(0xF8u8) // stuffing = 0
-	// Video PES (0x000001E0)
-	out.Push(0x00u8)
-	out.Push(0x00u8)
-	out.Push(0x01u8)
-	out.Push(0xE0u8)
-	out.Push(((pesPayloadLen >> 8) & 0xFF) as U8)
-	out.Push((pesPayloadLen & 0xFF) as U8)
-	out.Push(0x80u8)
-	out.Push(0x80u8) // PTS present
-	out.Push(5u8)
-	media.AppendPesTimestamp(out, 0x20u8, ptsMs as U64 * 90u64)
-	out.AppendSlice(annexB)
-	out
+	match gb28181.MuxElementaryToPs(.H264, .Aac, false, true, true, ptsMs as U64 * 90u64, annexB) {
+		.Ok(ps) => ps
+		.Err(_) => []
+	}
 }
 
-// --- GB/T 28181 SIP Session State Machine (REGISTER/MESSAGE/INVITE/ACK/BYE + Digest Anti-Replay) ---
+/// Stateful GB/T 28181 RTP / RFC 4571 MPEG-PS ingest adapter backed by `gb28181.PsDemuxer` and `gb28181.Rfc4571Framer`.
+pub struct GbRtpPsIngestBridge {
+	pub demuxer: gb28181.PsDemuxer
+	pub framer: gb28181.Rfc4571Framer
+	pub rtpPacketsIngested: I64
+	pub nalusPublished: I64
+}
+
+def GbRtpPsIngestBridge {
+	pub fun New() -> GbRtpPsIngestBridge {
+		GbRtpPsIngestBridge{
+			demuxer: gb28181.PsDemuxer.New()
+			framer: gb28181.Rfc4571Framer.New(gb28181.MAX_RFC4571_PACKET_BYTES)
+			rtpPacketsIngested: 0
+			nalusPublished: 0
+		}
+	}
+
+	pub fun WithExpectedSsrc(var self, ssrc: U32) {
+		self.demuxer.WithExpectedSsrc(ssrc)
+	}
+
+	fun PublishElementaryFrames(
+		var self,
+		esFrames: List[gb28181.ElementaryFrame],
+		streamId: String,
+		var registry: media.StreamRegistry,
+	) -> I64 ! core.HubError {
+		let demuxed: List[DemuxedPsFrame] = []
+		AppendElementaryToDemuxed(esFrames, demuxed)
+		var pushed: I64 = 0
+		var i: I64 = 0
+		for i < demuxed.Len() {
+			if demuxed[i].isVideo {
+				try registry.PublishNalu(streamId, demuxed[i].ptsMs, demuxed[i].data.AsSlice())
+				pushed += 1
+			}
+			i += 1
+		}
+		self.nalusPublished += pushed
+		.Ok(pushed)
+	}
+
+	/// Feeds one raw RFC 3550 RTP packet carrying MPEG-PS payload into `gb28181.PsDemuxer` and publishes to `registry`.
+	pub fun IngestRtpPacket(
+		var self,
+		rawRtp: Slice[U8],
+		streamId: String,
+		var registry: media.StreamRegistry,
+	) -> I64 ! core.HubError {
+		try core.ValidateStreamId(streamId)
+		let esFrames: List[gb28181.ElementaryFrame] = []
+		match self.demuxer.FeedRtpPacket(rawRtp, esFrames) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapGbErr(e))
+		}
+		self.rtpPacketsIngested += 1
+		self.PublishElementaryFrames(esFrames, streamId, var registry)
+	}
+
+	/// Feeds an already-decoded `gb28181.RtpPsPacket` (e.g. from `gb28181.GbRtpTcpReceiver`) into `registry`.
+	pub fun IngestRtpPsPacket(
+		var self,
+		pkt: gb28181.RtpPsPacket,
+		streamId: String,
+		var registry: media.StreamRegistry,
+	) -> I64 ! core.HubError {
+		try core.ValidateStreamId(streamId)
+		let esFrames: List[gb28181.ElementaryFrame] = []
+		match self.demuxer.FeedPsBytes(pkt.payload.AsSlice(), esFrames) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapGbErr(e))
+		}
+		if pkt.header.marker {
+			match self.demuxer.Flush(esFrames) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(MapGbErr(e))
+			}
+		}
+		self.rtpPacketsIngested += 1
+		self.PublishElementaryFrames(esFrames, streamId, var registry)
+	}
+
+	/// Feeds RFC 4571 RTP-over-TCP bytes into `gb28181.Rfc4571Framer` -> `gb28181.PsDemuxer` -> `registry`.
+	pub fun IngestRfc4571Bytes(
+		var self,
+		chunk: Slice[U8],
+		streamId: String,
+		var registry: media.StreamRegistry,
+	) -> I64 ! core.HubError {
+		try core.ValidateStreamId(streamId)
+		let rtpPackets: List[List[U8]] = []
+		match self.framer.Feed(chunk, rtpPackets) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapGbErr(e))
+		}
+		var totalPushed: I64 = 0
+		var i: I64 = 0
+		for i < rtpPackets.Len() {
+			totalPushed += try self.IngestRtpPacket(rtpPackets[i].AsSlice(), streamId, var registry)
+			i += 1
+		}
+		.Ok(totalPushed)
+	}
+}
+
+// --- GB/T 28181 SIP Session State Machine (backed by `gb28181.GbServer`) ---
 
 /// Dialog state for an active GB/T 28181 media invite session.
 pub enum GbSipDialogState {
@@ -287,20 +316,42 @@ pub struct GbSipResponse {
 	pub wire: String
 }
 
-/// Minimal production GB/T 28181 SIP session state machine with Digest authentication (`nc` anti-replay),
-/// Keepalive tracking, and `INVITE`/`ACK`/`BYE` stream activation in `StreamRegistry`.
+/// Production GB/T 28181-2016/2022 SIP platform adapter backed directly by `gb28181.GbServer`:
+/// supports MD5/SHA-256/SM3 Digest auth with monotonic `nc` anti-replay, Keepalive, Catalog,
+/// PTZ `DeviceControl`, and `INVITE`/`ACK`/`BYE` media dialog activation in `StreamRegistry`.
 pub struct Gb28181SipServer {
 	pub realm: String
 	pub user: String
 	pub password: String
 	pub mediaRecvIp: String
 	pub mediaRecvPort: U16
-	pub auth: rtsp.DigestAuthenticator
+	pub digestAlgorithm: gb28181.DigestAlgorithm
+	pub gbServer: gb28181.GbServer
 	pub devices: Map[String, GbRegisteredDevice]
 	pub sessions: Map[String, GbSipSession]
+	legacyReplayAs401: Bool
+}
+
+fun SafeGbStreamId(devOrChanId: String) -> String {
+	let sb = StringBuilder.WithCapacity(devOrChanId.Len() + 3)
+	sb.Append("gb_")
+	let bs = devOrChanId.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() && sb.Len() < 64 {
+		let c = bs[i]
+		if (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') ||
+				c == b'-' || c == b'_' {
+			sb.AppendByte(c)
+		}
+		i += 1
+	}
+	let id = sb.Build()
+	if id.Len() > 3 { id } else { "gb_device" }
 }
 
 def Gb28181SipServer {
+	/// Creates a `Gb28181SipServer` (SHA-256 Digest default for v0.2 backwards compatibility).
+	/// Use `NewSm3` or `NewWithAlgorithm` for GB/T 28181-2022 SM3 Digest authentication.
 	pub fun New(
 		realm: String,
 		user: String,
@@ -309,106 +360,107 @@ def Gb28181SipServer {
 		mediaRecvIp: String,
 		mediaRecvPort: U16,
 	) -> Gb28181SipServer {
+		Gb28181SipServer.NewInternal(
+			"34020000002000000001",
+			realm,
+			user,
+			password,
+			secret,
+			mediaRecvIp,
+			mediaRecvPort,
+			.Sha256,
+			true,
+		)
+	}
+
+	/// Creates a GB/T 28181-2022 `Gb28181SipServer` using national-standard `SM3` Digest authentication.
+	pub fun NewSm3(
+		serverId: String,
+		realm: String,
+		user: String,
+		password: String,
+		secret: Slice[U8],
+		mediaRecvIp: String,
+		mediaRecvPort: U16,
+	) -> Gb28181SipServer {
+		Gb28181SipServer.NewInternal(serverId, realm, user, password, secret, mediaRecvIp, mediaRecvPort, .Sm3, false)
+	}
+
+	/// Creates a `Gb28181SipServer` with an explicit `gb28181.DigestAlgorithm` (`Md5`, `Sha256`, or `Sm3`).
+	pub fun NewWithAlgorithm(
+		serverId: String,
+		realm: String,
+		user: String,
+		password: String,
+		secret: Slice[U8],
+		mediaRecvIp: String,
+		mediaRecvPort: U16,
+		algorithm: gb28181.DigestAlgorithm,
+	) -> Gb28181SipServer {
+		Gb28181SipServer.NewInternal(
+			serverId,
+			realm,
+			user,
+			password,
+			secret,
+			mediaRecvIp,
+			mediaRecvPort,
+			algorithm,
+			false,
+		)
+	}
+
+	fun NewInternal(
+		serverId: String,
+		realm: String,
+		user: String,
+		password: String,
+		secret: Slice[U8],
+		mediaRecvIp: String,
+		mediaRecvPort: U16,
+		algorithm: gb28181.DigestAlgorithm,
+		legacyReplayAs401: Bool,
+	) -> Gb28181SipServer {
+		let cfg = gb28181.GbServerConfig{
+			serverId: serverId
+			domain: realm
+			realm: realm
+			host: mediaRecvIp
+			port: 5060u16
+			defaultPassword: password
+			digestAlgorithm: algorithm
+			requireQop: true
+			nonceTtlSec: 300
+			defaultExpiresSec: 3600
+			keepaliveTimeoutSec: 180
+			maxDevices: iot.MAX_REGISTERED_CAMERAS
+		}
+		var srv = gb28181.GbServer.New(cfg, String.FromBytes(secret))
+		if user.Len() > 0 {
+			srv.SetDevicePassword(user, password)
+		}
 		Gb28181SipServer{
 			realm: realm
 			user: user
 			password: password
 			mediaRecvIp: mediaRecvIp
 			mediaRecvPort: mediaRecvPort
-			auth: rtsp.DigestAuthenticator.New(realm, secret)
+			digestAlgorithm: algorithm
+			gbServer: srv
 			devices: [:]
 			sessions: [:]
+			legacyReplayAs401: legacyReplayAs401
 		}
+	}
+
+	/// Configures an explicit per-device password in the underlying `gb28181.GbServer`.
+	pub fun SetDevicePassword(var self, deviceId: String, password: String) {
+		self.gbServer.SetDevicePassword(deviceId, password)
 	}
 
 	pub fun Close(var self) {
-		self.auth.Close()
-	}
-
-	fun FormatSipResp(
-		status: I64,
-		reason: String,
-		req: rtsp.SipRequest,
-		extraHdr: String,
-		contentType: String,
-		body: String,
-	) -> GbSipResponse {
-		let sb = StringBuilder.WithCapacity(512)
-		sb.Append("SIP/2.0 ")
-		sb.AppendI64(status)
-		sb.Append(" ")
-		sb.Append(reason)
-		sb.Append("\r\nVia: ")
-		sb.Append(req.via)
-		sb.Append("\r\nFrom: ")
-		sb.Append(req.fromHeader)
-		sb.Append("\r\nTo: ")
-		sb.Append(req.toHeader)
-		sb.Append("\r\nCall-ID: ")
-		sb.Append(req.callId)
-		sb.Append("\r\nCSeq: ")
-		sb.Append(req.cseq)
-		sb.Append("\r\n")
-		if extraHdr.Len() > 0 {
-			sb.Append(extraHdr)
-			sb.Append("\r\n")
-		}
-		if contentType.Len() > 0 {
-			sb.Append("Content-Type: ")
-			sb.Append(contentType)
-			sb.Append("\r\n")
-		}
-		sb.Append("Content-Length: ")
-		sb.AppendI64(body.Bytes().Len())
-		sb.Append("\r\n\r\n")
-		if body.Len() > 0 {
-			sb.Append(body)
-		}
-		GbSipResponse{ statusCode: status; reason: reason; wire: sb.Build() }
-	}
-
-	/// Extracts a safe stream/device identifier from a SIP URI or `From:` header.
-	fun ExtractDeviceId(rawFrom: String) -> String {
-		// e.g. "<sip:34020000001320000001@127.0.0.1>" -> "34020000001320000001"
-		var s = rawFrom
-		if let .Some(sipIdx) = s.IndexOf("sip:") {
-			s = s.Slice(sipIdx + 4, s.Len())
-		}
-		if let .Some(atIdx) = s.IndexOf("@") {
-			s = s.Slice(0, atIdx)
-		}
-		let sb = StringBuilder.WithCapacity(s.Len())
-		var i: I64 = 0
-		for i < s.Len() && i < 64 {
-			let c = s.ByteAt(i)
-			if (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') ||
-					(c >= b'0' && c <= b'9') || c == b'-' || c == b'_' {
-				sb.AppendByte(c)
-			}
-			i += 1
-		}
-		let id = sb.Build()
-		if id.Len() > 0 { id } else { "gb_device" }
-	}
-
-	/// Extracts the `Authorization:` header value from raw SIP wire bytes (case-insensitive).
-	fun ExtractSipAuthorization(sipWire: Slice[U8]) -> String {
-		let text = String.FromBytes(sipWire)
-		let hdrPart = match text.IndexOf("\r\n\r\n") {
-			.Some(idx) => text.Slice(0, idx)
-			.None => text
-		}
-		let lines = hdrPart.Split("\r\n")
-		var i: I64 = 1
-		for i < lines.Len() {
-			let ln = lines[i]
-			let low = ln.ToAsciiLower()
-			if low.StartsWith("authorization:") {
-				return ln.Slice(14, ln.Len()).Trim()
-			}
-			i += 1
-		}
-		""
+		self.sessions.Clear()
+		self.devices.Clear()
 	}
 
 	/// Returns the number of currently active (non-closed) SIP sessions.
@@ -416,74 +468,187 @@ def Gb28181SipServer {
 		self.sessions.Len()
 	}
 
-	/// Processes a raw SIP request (`REGISTER`, `MESSAGE`, `INVITE`, `ACK`, `BYE`) enforcing Digest
-	/// authentication (`nc` anti-replay) on `REGISTER` and wiring `INVITE`/`ACK` into `registry`.
-	pub fun HandleSipRequest(
-		var self,
-		sipWire: Slice[U8],
-		nowMs: I64,
-		var registry: media.StreamRegistry,
-	) -> GbSipResponse ! core.HubError {
-		let req = match rtsp.ParseSipRequest(sipWire) {
-			.Ok(r) => r
-			.Err(e) => {
-				if e.kind == .HeaderInjection {
-					return .Err(core.NewHubError(.HeaderInjection, e.message))
-				}
-				return .Err(core.NewHubError(.InvalidPacket, e.message))
-			}
+	/// Returns the number of registered devices tracked in `gb28181.GbServer`.
+	pub fun DeviceCount(self) -> I64 {
+		self.gbServer.DeviceCount()
+	}
+
+	/// Returns all MANSCDP Catalog channels discovered under `deviceId`.
+	pub fun ListCatalogChannels(self, deviceId: String) -> List[gb28181.CatalogItem] {
+		self.gbServer.ListChannels(deviceId)
+	}
+
+	/// Sweeps expired device registrations and Keepalive timeouts at `nowSec`.
+	pub fun SweepTimeouts(var self, nowSec: I64) -> List[String] {
+		self.gbServer.SweepTimeouts(nowSec)
+	}
+
+	/// Builds an outbound GB/T 28181 Catalog query SIP request via `gb28181.GbServer`.
+	pub fun BuildCatalogQuery(var self, deviceId: String, sn: U32) -> gb28181.SipRequest ! core.HubError {
+		match self.gbServer.BuildCatalogQueryRequest(deviceId, sn) {
+			.Ok(req) => .Ok(req)
+			.Err(e) => .Err(MapGbErr(e))
 		}
-		let devId = Gb28181SipServer.ExtractDeviceId(req.fromHeader)
-		let authHeader = Gb28181SipServer.ExtractSipAuthorization(sipWire)
+	}
+
+	/// Builds an outbound GB/T 28181 PTZ control SIP request via `gb28181.GbServer`.
+	pub fun BuildPtzControl(
+		var self,
+		deviceId: String,
+		channelId: String,
+		sn: U32,
+		ptz: gb28181.PtzCommand,
+	) -> gb28181.SipRequest ! core.HubError {
+		match self.gbServer.BuildPtzControlRequest(deviceId, channelId, sn, ptz) {
+			.Ok(req) => .Ok(req)
+			.Err(e) => .Err(MapGbErr(e))
+		}
+	}
+
+	/// Builds an outbound platform-initiated `INVITE` SIP request with GB/T 28181 SDP targeting `channelId`.
+	pub fun BuildMediaInvite(
+		var self,
+		deviceId: String,
+		channelId: String,
+		ssrc10: String,
+		transport: gb28181.GbMediaTransport,
+	) -> gb28181.SipRequest ! core.HubError {
+		let sdpCfg = gb28181.GbSdp{
+			deviceId: channelId
+			sessionType: .Play
+			ip: self.mediaRecvIp
+			port: self.mediaRecvPort
+			transport: transport
+			direction: "recvonly"
+			ssrc10: ssrc10
+		}
+		match self.gbServer.BuildInviteRequest(deviceId, channelId, sdpCfg) {
+			.Ok(req) => .Ok(req)
+			.Err(e) => .Err(MapGbErr(e))
+		}
+	}
+
+	/// Completes a platform-initiated `INVITE` upon receiving `200 OK`, activates the channel stream
+	/// in `registry`, and returns the `ACK` SIP request.
+	pub fun CompleteInviteOk(
+		var self,
+		resp: gb28181.SipResponse,
+		var registry: media.StreamRegistry,
+	) -> gb28181.SipRequest ! core.HubError {
+		let ack = match self.gbServer.HandleInviteOk(resp) {
+			.Ok(a) => a
+			.Err(e) => return .Err(MapGbErr(e))
+		}
+		let callId = resp.CallId()
+		if let .Some(dlg) = self.gbServer.GetDialog(callId) {
+			let sid = SafeGbStreamId(dlg.channelId)
+			try core.ValidateStreamId(sid)
+			_ = try registry.GetOrCreate(sid)
+			self.sessions.Set(callId, GbSipSession{
+				callId: callId
+				deviceId: dlg.deviceId
+				streamId: sid
+				ssrc10: dlg.ssrc10
+				state: .Streaming
+			})
+		}
+		.Ok(ack)
+	}
+
+	/// Builds an outbound `BYE` request to tear down an established media dialog and reclaims session state.
+	pub fun BuildMediaBye(var self, callId: String) -> gb28181.SipRequest ! core.HubError {
+		let bye = match self.gbServer.BuildByeRequest(callId) {
+			.Ok(b) => b
+			.Err(e) => return .Err(MapGbErr(e))
+		}
+		_ = self.sessions.Delete(callId)
+		.Ok(bye)
+	}
+
+	fun EncodeResponse(resp: gb28181.SipResponse) -> GbSipResponse ! core.HubError {
+		let wire = match resp.EncodeString() {
+			.Ok(s) => s
+			.Err(e) => return .Err(MapGbErr(e))
+		}
+		.Ok(GbSipResponse{ statusCode: resp.statusCode as I64; reason: resp.reason; wire: wire })
+	}
+
+	/// Processes a parsed `gb28181.SipRequest` (REGISTER/MESSAGE/NOTIFY/INVITE/ACK/BYE/OPTIONS)
+	/// directly through `gb28181.GbServer`, synchronizing device/catalog/stream state with `registry`.
+	pub fun HandleGbRequest(
+		var self,
+		reqIn: gb28181.SipRequest,
+		remoteAddr: String,
+		nowSec: I64,
+		var registry: media.StreamRegistry,
+	) -> gb28181.SipResponse ! core.HubError {
+		var req = reqIn
+		let fromHdr = req.Header("From") ?? ""
+		let devId = gb28181.ExtractDeviceIdFromHeader(fromHdr) ?? "gb_device"
 
 		match req.method {
 			.Register => {
-				if authHeader.Bytes().Len() == 0 {
-					let ch = self.auth.IssueChallenge(.Sha256)
-					return .Ok(Gb28181SipServer.FormatSipResp(401, "Unauthorized", req, "WWW-Authenticate: " + ch, "", ""))
-				}
-				match self.auth.VerifyAuthorization(authHeader, self.user, self.password, "REGISTER", req.uri) {
-					.Ok(_) => {}
-					.Err(e) => {
-						let ch = self.auth.IssueChallenge(.Sha256)
-						return .Ok(Gb28181SipServer.FormatSipResp(
-							401,
-							"Unauthorized",
-							req,
-							"WWW-Authenticate: " + ch + "\r\nX-Auth-Error: " + e.kind.ToString(),
-							"",
-							"",
-						))
+				// Backwards compatibility for legacy callers that omit `algorithm=` when answering SHA-256 Digest.
+				if self.legacyReplayAs401 && self.digestAlgorithm == .Sha256 {
+					if let .Some(authVal) = req.Header("Authorization") {
+						if !authVal.ToAsciiLower().Contains("algorithm=") {
+							req.SetHeader("Authorization", authVal + ", algorithm=SHA-256")
+						}
 					}
 				}
-				if !self.devices.Has(devId) && self.devices.Len() >= iot.MAX_REGISTERED_CAMERAS {
-					return .Ok(Gb28181SipServer.FormatSipResp(503, "Service Unavailable", req, "", "", ""))
+				var resp = match self.gbServer.HandleRequest(req, remoteAddr, nowSec) {
+					.Ok(r) => r
+					.Err(e) => return .Err(MapGbErr(e))
 				}
-				self.devices.Set(devId, GbRegisteredDevice{ deviceId: devId; uri: req.uri; lastKeepaliveMs: nowMs })
-				.Ok(Gb28181SipServer.FormatSipResp(200, "OK", req, "", "", ""))
-			}
-			.Message => {
-				if !self.devices.Has(devId) {
-					return .Ok(Gb28181SipServer.FormatSipResp(403, "Forbidden", req, "", "", ""))
-				}
-				let bodyStr = req.body
-				// Reject XXE / DOCTYPE in SIP MESSAGE XML payloads
-				if bodyStr.ToAsciiLower().Contains("<!doctype") || bodyStr.ToAsciiLower().Contains("<!entity") {
-					return .Err(core.NewHubError(.XxeDetected, "iot-media-hub: XXE blocked in GB28181 MESSAGE"))
-				}
-				if let .Some(dev) = self.devices.Get(devId) {
+				if resp.statusCode == 200u16 {
 					self.devices.Set(
 						devId,
-						GbRegisteredDevice{ deviceId: dev.deviceId; uri: dev.uri; lastKeepaliveMs: nowMs },
+						GbRegisteredDevice{ deviceId: devId; uri: req.uri; lastKeepaliveMs: nowSec * 1000 },
 					)
+				} else if self.legacyReplayAs401 && resp.statusCode == 403u16 {
+					// Legacy v0.2 callers expect 401 Unauthorized on Digest failure/replay
+					resp = gb28181.SipResponse.FromRequest(req, 401u16, "Unauthorized")
+					resp.SetHeader("X-Auth-Error", "replay_or_auth_failed")
 				}
-				.Ok(Gb28181SipServer.FormatSipResp(200, "OK", req, "", "", ""))
+				.Ok(resp)
+			}
+			.Message => {
+				let lowBody = req.body.ToAsciiLower()
+				if lowBody.Contains("<!doctype") || lowBody.Contains("<!entity") {
+					return .Err(core.NewHubError(.XxeDetected, "iot-media-hub: XXE blocked in GB28181 MESSAGE"))
+				}
+				if self.gbServer.GetDevice(devId).IsNone() {
+					return .Ok(gb28181.SipResponse.FromRequest(req, 403u16, "Forbidden"))
+				}
+				let resp = match self.gbServer.HandleRequest(req, remoteAddr, nowSec) {
+					.Ok(r) => r
+					.Err(e) => return .Err(MapGbErr(e))
+				}
+				if resp.statusCode == 200u16 {
+					if let .Some(dev) = self.devices.Get(devId) {
+						self.devices.Set(
+							devId,
+							GbRegisteredDevice{ deviceId: dev.deviceId; uri: dev.uri; lastKeepaliveMs: nowSec * 1000 },
+						)
+					}
+				}
+				.Ok(resp)
+			}
+			.Notify => {
+				let lowBody = req.body.ToAsciiLower()
+				if lowBody.Contains("<!doctype") || lowBody.Contains("<!entity") {
+					return .Err(core.NewHubError(.XxeDetected, "iot-media-hub: XXE blocked in GB28181 NOTIFY"))
+				}
+				match self.gbServer.HandleRequest(req, remoteAddr, nowSec) {
+					.Ok(r) => .Ok(r)
+					.Err(e) => .Err(MapGbErr(e))
+				}
 			}
 			.Invite => {
-				if !self.devices.Has(devId) {
-					return .Ok(Gb28181SipServer.FormatSipResp(403, "Forbidden", req, "", "", ""))
+				if self.gbServer.GetDevice(devId).IsNone() {
+					return .Ok(gb28181.SipResponse.FromRequest(req, 403u16, "Forbidden"))
 				}
-				// Prune any closed sessions before checking capacity to prevent long-run 503 exhaustion.
+				// Reclaim any closed sessions before checking capacity
 				let closedIds: List[String] = []
 				for cid, existing in self.sessions {
 					if existing.state == .Closed {
@@ -493,36 +658,44 @@ def Gb28181SipServer {
 				for cid in closedIds {
 					_ = self.sessions.Delete(cid)
 				}
-				if !self.sessions.Has(req.callId) && self.sessions.Len() >= iot.MAX_REGISTERED_CAMERAS * 2 {
-					return .Ok(Gb28181SipServer.FormatSipResp(503, "Service Unavailable", req, "", "", ""))
+				let callId = req.CallId()
+				if !self.sessions.Has(callId) && self.sessions.Len() >= iot.MAX_REGISTERED_CAMERAS * 2 {
+					return .Ok(gb28181.SipResponse.FromRequest(req, 503u16, "Service Unavailable"))
 				}
-				let streamId = "gb_" + devId
-				let safeStreamId = if streamId.Len() > 64 {
-					streamId.Slice(0, 64)
-				} else {
-					streamId
-				}
+				let safeStreamId = SafeGbStreamId(devId)
 				try core.ValidateStreamId(safeStreamId)
 				let ssrc10 = "0100000001"
-				let sdp = match rtsp.BuildGbInviteSdp(devId, self.mediaRecvIp, self.mediaRecvPort, ssrc10) {
+				let sdp = match gb28181.BuildGbSdp(gb28181.GbSdp{
+					deviceId: devId
+					sessionType: .Play
+					ip: self.mediaRecvIp
+					port: self.mediaRecvPort
+					transport: .Udp
+					direction: "recvonly"
+					ssrc10: ssrc10
+				}) {
 					.Ok(s) => s
-					.Err(e) => return .Err(core.NewHubError(.IotFailed, e.message))
+					.Err(e) => return .Err(MapGbErr(e))
 				}
-				self.sessions.Set(req.callId, GbSipSession{
-					callId: req.callId
+				self.sessions.Set(callId, GbSipSession{
+					callId: callId
 					deviceId: devId
 					streamId: safeStreamId
 					ssrc10: ssrc10
 					state: .Inviting
 				})
-				.Ok(Gb28181SipServer.FormatSipResp(200, "OK", req, "", "APPLICATION/SDP", sdp))
+				var resp = gb28181.SipResponse.FromRequest(req, 200u16, "OK")
+				resp.SetHeader("Content-Type", "APPLICATION/SDP")
+				resp.body = sdp
+				.Ok(resp)
 			}
 			.Ack => {
-				match self.sessions.Get(req.callId) {
+				let callId = req.CallId()
+				match self.sessions.Get(callId) {
 					.Some(sess) => {
 						if sess.state == .Inviting {
 							_ = try registry.GetOrCreate(sess.streamId)
-							self.sessions.Set(req.callId, GbSipSession{
+							self.sessions.Set(callId, GbSipSession{
 								callId: sess.callId
 								deviceId: sess.deviceId
 								streamId: sess.streamId
@@ -530,20 +703,52 @@ def Gb28181SipServer {
 								state: .Streaming
 							})
 						}
-						.Ok(Gb28181SipServer.FormatSipResp(200, "OK", req, "", "", ""))
+						.Ok(gb28181.SipResponse.FromRequest(req, 200u16, "OK"))
 					}
-					.None => .Ok(Gb28181SipServer.FormatSipResp(481, "Call/Transaction Does Not Exist", req, "", "", ""))
+					.None => .Ok(gb28181.SipResponse.FromRequest(req, 481u16, "Call/Transaction Does Not Exist"))
 				}
 			}
 			.Bye => {
-				match self.sessions.Get(req.callId) {
-					.Some(_) => {
-						_ = self.sessions.Delete(req.callId)
-						.Ok(Gb28181SipServer.FormatSipResp(200, "OK", req, "", "", ""))
-					}
-					.None => .Ok(Gb28181SipServer.FormatSipResp(481, "Call/Transaction Does Not Exist", req, "", "", ""))
+				let callId = req.CallId()
+				let hadLocal = self.sessions.Has(callId)
+				if hadLocal {
+					_ = self.sessions.Delete(callId)
 				}
+				let gbResp = match self.gbServer.HandleRequest(req, remoteAddr, nowSec) {
+					.Ok(r) => r
+					.Err(e) => return .Err(MapGbErr(e))
+				}
+				if hadLocal && gbResp.statusCode == 481u16 {
+					return .Ok(gb28181.SipResponse.FromRequest(req, 200u16, "OK"))
+				}
+				.Ok(gbResp)
+			}
+			_ => match self.gbServer.HandleRequest(req, remoteAddr, nowSec) {
+				.Ok(r) => .Ok(r)
+				.Err(e) => .Err(MapGbErr(e))
 			}
 		}
+	}
+
+	/// Processes raw SIP wire bytes via `gb28181.TryParseSipFrame` and `gb28181.GbServer`.
+	pub fun HandleSipRequest(
+		var self,
+		sipWire: Slice[U8],
+		nowMs: I64,
+		var registry: media.StreamRegistry,
+	) -> GbSipResponse ! core.HubError {
+		let frame = match gb28181.TryParseSipFrame(sipWire, gb28181.SipLimits.Default()) {
+			.Ok(f) => f
+			.Err(e) => return .Err(MapGbErr(e))
+		}
+		let req = match frame {
+			.Complete(.Request(r), _) => r
+			.Complete(.Response(_), _) => {
+				return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: expected SIP request, got response"))
+			}
+			.Incomplete => return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: incomplete SIP request frame"))
+		}
+		let resp = try self.HandleGbRequest(req, "127.0.0.1:5060", nowMs / 1000, var registry)
+		Gb28181SipServer.EncodeResponse(resp)
 	}
 }

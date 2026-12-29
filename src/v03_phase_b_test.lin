@@ -1,0 +1,1028 @@
+//! Phase B-1/B-2 v0.3 Loopback E2E tests for `iot-media-hub`:
+//! 1. `gb28181 ^0.1.0` (SIP Register/Digest-SM3/Keepalive/Catalog/INVITE/ACK + RFC 4571 MPEG-PS/RTP over live TCP -> StreamRegistry -> HTTP-FLV/HLS)
+//! 2. `webrtc-lite ^0.1.0` (WHIP ingest + WHEP playback HTTP signaling + real UDP ICE/DTLS/SRTP/SFU fanout + live Hub FLV fanout)
+//! 3. Zero-CDN Studio Admin Console (`svg ^0.1.0`, `icons ^0.1.0`, `chart ^0.2.1`, strict CSPRNG CSP nonce, XSS/SSRF defense)
+
+@file:When(BuildTarget.IS_TEST)
+
+import gb28181
+import std.net
+import std.strings
+import std.testing
+import std.time
+import webrtc_lite
+
+fun MakeV03Seed32(tag: U8) -> Array[U8, 32] {
+	var out: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		out[i] = (tag as I64 * 17 + i * 7 + 3 & 0xFF) as U8
+		i += 1
+	}
+	out
+}
+
+fun MakeV03OfferSdp(ufrag: String, pwd: String, fingerprint: String, ssrc: U32, dir: String) -> String {
+	"v=0\r\n" + "o=- 424242 2 IN IP4 127.0.0.1\r\n" + "s=-\r\n" + "t=0 0\r\n" +
+		"a=group:BUNDLE 0\r\n" + "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n" + "c=IN IP4 0.0.0.0\r\n" +
+		"a=mid:0\r\n" + "a=ice-ufrag:" + ufrag + "\r\n" + "a=ice-pwd:" + pwd + "\r\n" +
+		"a=fingerprint:sha-256 " + fingerprint + "\r\n" + "a=setup:actpass\r\n" + "a=" + dir +
+		"\r\n" + "a=rtcp-mux\r\n" + "a=rtpmap:96 H264/90000\r\n" + "a=ssrc:" + ssrc.ToString() +
+		" cname:v03-client\r\n"
+}
+
+struct V03HttpResp {
+	statusLine: String
+	headers: String
+	body: List[U8]
+}
+
+fun V03ExtractHeader(headers: String, nameLower: String) -> String {
+	let lines = headers.Split("\r\n")
+	var i: I64 = 1
+	for i < lines.Len() {
+		let ln = lines[i]
+		let low = ln.ToAsciiLower()
+		if low.StartsWith(nameLower + ":") {
+			return ln.Slice(nameLower.Len() + 1, ln.Len()).Trim()
+		}
+		i += 1
+	}
+	""
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun V03HttpExchange(
+	addrStr: String,
+	method: String,
+	path: String,
+	extraHeaders: String,
+	body: String,
+) -> V03HttpResp ! String {
+	let sa = match net.SocketAddr.Parse(addrStr) {
+		.Some(a) => a
+		.None => return .Err("bad http addr: " + addrStr)
+	}
+	var conn = match net.TcpStream.Connect(sa) {
+		.Ok(c) => c
+		.Err(e) => return .Err("tcp connect failed: " + e.ToString())
+	}
+	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(4000))
+
+	let sb = StringBuilder.WithCapacity(512 + body.Len())
+	sb.Append(method)
+	sb.Append(" ")
+	sb.Append(path)
+	sb.Append(" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n")
+	if extraHeaders.Len() > 0 {
+		sb.Append(extraHeaders)
+	}
+	sb.Append("Content-Length: ")
+	sb.AppendI64(body.Bytes().Len())
+	sb.Append("\r\n\r\n")
+	if body.Len() > 0 {
+		sb.Append(body)
+	}
+	let rawReq = sb.Build()
+	if !TestWriteAllTcp(var conn, rawReq.Bytes()) {
+		return .Err("http write failed")
+	}
+
+	let rx = List[U8].WithCapacity(8192)
+	for rx.Len() < 262144 {
+		match conn.Read(rx, 4096) {
+			.Ok(n) => {
+				if n <= 0 {
+					break
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	let sl = rx.AsSlice()
+	var splitAt: I64 = -1
+	var i: I64 = 0
+	for sl.Len() - i >= 4 {
+		if sl[i] == 0x0Du8 && sl[i + 1] == 0x0Au8 && sl[i + 2] == 0x0Du8 && sl[i + 3] == 0x0Au8 {
+			splitAt = i
+			break
+		}
+		i += 1
+	}
+	if splitAt < 0 {
+		return .Err("malformed http response without CRLFCRLF")
+	}
+	let hdrs = String.FromBytes(sl[0..splitAt])
+	let lines = hdrs.Split("\r\n")
+	let statusLine = if lines.Len() > 0 { lines[0] } else { "" }
+	let bodyList = List[U8].WithCapacity(sl.Len() - (splitAt + 4))
+	if sl.Len() > splitAt + 4 {
+		bodyList.AppendSlice(sl[splitAt + 4..sl.Len()])
+	}
+	.Ok(V03HttpResp{ statusLine: statusLine; headers: hdrs; body: bodyList })
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun V03ReadSipResp(var conn: net.TcpStream, rxBuf: List[U8]) -> gb28181.SipMessage ! String {
+	var steps: I64 = 0
+	for steps < 40 {
+		steps += 1
+		match gb28181.TryParseSipFrame(rxBuf.AsSlice(), gb28181.SipLimits.Default()) {
+			.Ok(.Complete(msg, consumed)) => {
+				let remLen = rxBuf.Len() - consumed
+				if remLen > 0 {
+					let rem = List[U8].WithCapacity(remLen)
+					rem.AppendSlice(rxBuf.AsSlice()[consumed..rxBuf.Len()])
+					rxBuf.Clear()
+					rxBuf.AppendSlice(rem.AsSlice())
+				} else {
+					rxBuf.Clear()
+				}
+				return .Ok(msg)
+			}
+			.Ok(.Incomplete) => {
+				match conn.Read(rxBuf, 4096) {
+					.Ok(n) => if n <= 0 {
+						return .Err("sip tcp EOF")
+					}
+					.Err(e) => return .Err("sip tcp read failed: " + e.ToString())
+				}
+			}
+			.Err(e) => return .Err("sip parse error: " + e.ToString())
+		}
+	}
+	.Err("sip response timeout")
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV03Gb28181Sm3RegisterCatalogInviteAndTcpLoopbackPsIngest(t: ^testing.Test) {
+	// 1. Start HubServer + Gb28181TcpHubBridge (SM3 Digest, ephemeral TCP SIP & RTP ports)
+	var cfg = HubServerConfig.Default()
+	cfg.httpListenAddr = "127.0.0.1:0"
+	cfg.rtmpListenAddr = "127.0.0.1:0"
+	cfg.rtspListenAddr = "127.0.0.1:0"
+	var hub = match HubServer.Start(cfg) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer hub.Stop()
+
+	let devId = "34020000001320000001"
+	let chanId = "34020000001310000001"
+	let streamId = "gb_" + chanId
+	var gbCfg = Gb28181BridgeConfig.DefaultSm3("127.0.0.1", streamId)
+	gbCfg.defaultPassword = "Sm3CameraPass!2026"
+	var bridge = match Gb28181TcpHubBridge.Start(gbCfg, hub.SharedState()) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Gb28181TcpHubBridge.Start failed: " + e.ToString())
+			return
+		}
+	}
+	defer bridge.Stop()
+
+	// 2. Connect real TCP SIP device client (`gb28181.GbDeviceClient`)
+	let sipAddr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), bridge.sipPort)
+	var sipConn = match net.TcpStream.Connect(sipAddr) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("SIP TCP connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer sipConn.Close()
+	sipConn.SetReadTimeout(time.Duration.FromMillis(4000))
+
+	var devClient = gb28181.GbDeviceClient.New(
+		devId,
+		gbCfg.serverId,
+		gbCfg.realm,
+		gbCfg.defaultPassword,
+		"127.0.0.1",
+		5061u16,
+		"127.0.0.1",
+		bridge.sipPort,
+	)
+	let sipRx = List[U8].WithCapacity(4096)
+
+	// Step A: Unauthenticated REGISTER -> 401 with SM3 Digest challenge
+	let reg1 = devClient.BuildRegister(3600, "sm3-reg-call-1")
+	let reg1Wire = match reg1.Encode() {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(TestWriteAllTcp(var sipConn, reg1Wire.AsSlice()))
+	let msg401 = match V03ReadSipResp(var sipConn, sipRx) {
+		.Ok(.Response(r)) => r
+		.Ok(_) => {
+			t.Fail("expected SIP 401 response")
+			return
+		}
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(msg401.statusCode, 401u16)
+	let wwwAuth = msg401.Header("WWW-Authenticate") ?? ""
+	t.Assert(wwwAuth.Contains("algorithm=SM3"), "GB/T 28181-2022 challenge must negotiate SM3 Digest")
+
+	// Step B: Authenticated SM3 Digest REGISTER -> 200 OK
+	let reg2 = match devClient.BuildRegisterWithAuth(msg401, 3600, "sm3-reg-call-1", "sm3cnonce01") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("BuildRegisterWithAuth failed: " + e.ToString())
+			return
+		}
+	}
+	let reg2Wire = match reg2.Encode() {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(TestWriteAllTcp(var sipConn, reg2Wire.AsSlice()))
+	let msg200 = match V03ReadSipResp(var sipConn, sipRx) {
+		.Ok(.Response(r)) => r
+		.Ok(_) => {
+			t.Fail("expected SIP 200 response")
+			return
+		}
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(msg200.statusCode, 200u16)
+
+	// Step C: Exact Digest nc replay MUST be rejected with 403 Forbidden (Replay Detected)
+	t.Assert(TestWriteAllTcp(var sipConn, reg2Wire.AsSlice()))
+	let msgReplay = match V03ReadSipResp(var sipConn, sipRx) {
+		.Ok(.Response(r)) => r
+		.Ok(_) => {
+			t.Fail("expected SIP 403 replay response")
+			return
+		}
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(msgReplay.statusCode, 403u16)
+
+	// Step D: MANSCDP Keepalive + Catalog response over live TCP
+	let kaReq = match devClient.BuildKeepalive(10u32) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let kaWire = match kaReq.Encode() {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(TestWriteAllTcp(var sipConn, kaWire.AsSlice()))
+	let kaResp = match V03ReadSipResp(var sipConn, sipRx) {
+		.Ok(.Response(r)) => r
+		.Ok(_) => {
+			t.Fail("expected keepalive 200 OK")
+			return
+		}
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(kaResp.statusCode, 200u16)
+
+	let catReq = match devClient.BuildCatalogResponse(11u32, [
+		gb28181.CatalogItem{
+			deviceId: chanId
+			name: "North-Gate-4K"
+			manufacturer: "LinCam"
+			status: "ON"
+		},
+		gb28181.CatalogItem{
+			deviceId: "34020000001310000002"
+			name: "South-Gate-4K"
+			manufacturer: "LinCam"
+			status: "ON"
+		},
+	]) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let catWire = match catReq.Encode() {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(TestWriteAllTcp(var sipConn, catWire.AsSlice()))
+	let catResp = match V03ReadSipResp(var sipConn, sipRx) {
+		.Ok(.Response(r)) => r
+		.Ok(_) => {
+			t.Fail("expected catalog 200 OK")
+			return
+		}
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(catResp.statusCode, 200u16)
+	let discovered = bridge.ListCatalogChannels(devId)
+	t.Equal(discovered.Len(), 2)
+
+	// Step E: Platform-initiated INVITE (TCP passive) -> device 200 OK SDP answer -> server ACK + stream activation
+	let inviteReq = match bridge.BuildMediaInvite(devId, chanId, "0100000001", .TcpPassive) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("BuildMediaInvite failed: " + e.ToString())
+			return
+		}
+	}
+	let inviteAns = match devClient.BuildInviteAnswer(inviteReq, 40000u16) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("BuildInviteAnswer failed: " + e.ToString())
+			return
+		}
+	}
+	let ansWire = match inviteAns.Encode() {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(TestWriteAllTcp(var sipConn, ansWire.AsSlice()))
+	let ackMsg = match V03ReadSipResp(var sipConn, sipRx) {
+		.Ok(.Request(r)) => r
+		.Ok(_) => {
+			t.Fail("expected SIP ACK request from platform")
+			return
+		}
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(ackMsg.method, gb28181.SipMethod.Ack)
+
+	// 3. Stream real RFC 4571 RTP-over-TCP MPEG-PS (H.264 SPS + PPS + IDR + Delta) into Gb28181TcpHubBridge!
+	let rtpAddr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), bridge.rtpPort)
+	var rtpConn = match net.TcpStream.Connect(rtpAddr) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("RTP TCP connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer rtpConn.Close()
+
+	let sc: Array[U8, 4] = [0x00u8, 0x00u8, 0x00u8, 0x01u8]
+	let sps: Array[U8, 4] = [0x67u8, 0x42u8, 0x00u8, 0x1Eu8]
+	let pps: Array[U8, 4] = [0x68u8, 0xCEu8, 0x3Cu8, 0x80u8]
+	let idr: Array[U8, 12] = [
+		0x65u8, 0x88u8, 0x84u8, 0x00u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0x11u8, 0x22u8, 0x33u8,
+		0x44u8,
+	]
+	let annexB = List[U8].WithCapacity(64)
+	annexB.AppendSlice(sc.AsSlice())
+	annexB.AppendSlice(sps.AsSlice())
+	annexB.AppendSlice(sc.AsSlice())
+	annexB.AppendSlice(pps.AsSlice())
+	annexB.AppendSlice(sc.AsSlice())
+	annexB.AppendSlice(idr.AsSlice())
+
+	let psBytes = match gb28181.MuxElementaryToPs(.H264, .Aac, false, true, true, 90000u64, annexB.AsSlice()) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let rtpPkts = match gb28181.PacketizePsToRtp(psBytes.AsSlice(), 0x05F5E101u32, 1u16, 90000u32, 96u8, 1200) {
+		.Ok(ps) => ps
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var pi: I64 = 0
+	for pi < rtpPkts.Len() {
+		let framed = match gb28181.EncodeRfc4571Frame(rtpPkts[pi].AsSlice()) {
+			.Ok(f) => f
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Assert(TestWriteAllTcp(var rtpConn, framed.AsSlice()))
+		pi += 1
+	}
+
+	var waited: I64 = 0
+	for waited < 2000 {
+		if bridge.Stats().nalusPublished >= 3 {
+			break
+		}
+		time.SleepMillis(10)
+		waited += 10
+	}
+	let bStats = bridge.Stats()
+	t.Equal(bStats.registeredDevices, 1)
+	t.Assert(bStats.nalusPublished >= 3, "expected SPS+PPS+IDR published from GB28181 MPEG-PS over TCP")
+
+	// 4. Verify live HTTP-FLV & playable HLS MPEG-TS playback of the GB/T 28181 ingested stream!
+	let flvResp = match V03HttpExchange(hub.httpAddr, "GET", "/live/" + streamId + ".flv", "", "") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(flvResp.statusLine.Contains("200 OK"))
+	t.Assert(flvResp.body.Len() > 13 && flvResp.body[0] == b'F' && flvResp.body[1] == b'L' && flvResp.body[2] == b'V')
+
+	let hlsResp = match V03HttpExchange(hub.httpAddr, "GET", "/live/" + streamId + "/index.m3u8", "", "") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(hlsResp.statusLine.Contains("200 OK"))
+	t.Assert(String.FromBytes(hlsResp.body.AsSlice()).Contains("#EXTM3U"))
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV03WebRtcWhipWhepSignalingAndLoopbackUdpFanout(t: ^testing.Test) {
+	// 1. Start HubServer + HubWebRtcUdpGateway on ephemeral loopback ports
+	var cfg = HubServerConfig.Default()
+	cfg.httpListenAddr = "127.0.0.1:0"
+	cfg.rtmpListenAddr = "127.0.0.1:0"
+	cfg.rtspListenAddr = "127.0.0.1:0"
+	cfg.whipBearerToken = "v03-whip-bearer-token"
+	var hub = match HubServer.Start(cfg) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer hub.Stop()
+
+	var rtcGw = match HubWebRtcUdpGateway.Start("127.0.0.1:0", hub.SharedState()) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail("HubWebRtcUdpGateway.Start failed: " + e.ToString())
+			return
+		}
+	}
+	defer rtcGw.Stop()
+
+	let gwSockAddr = StunAddrToSocketAddr(rtcGw.stunAddr)
+	let authHdrs = "Authorization: Bearer v03-whip-bearer-token\r\nContent-Type: application/sdp\r\n"
+
+	// 2. Auth & path traversal guards on WHIP endpoint
+	let unauthResp = match V03HttpExchange(hub.httpAddr, "POST", "/whip/cam_rtc", "Content-Type: application/sdp\r\n", "") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(unauthResp.statusLine.Contains("401"))
+
+	let badSidResp = match V03HttpExchange(hub.httpAddr, "POST", "/whip/../evil", authHdrs, "") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(badSidResp.statusLine.Contains("400"))
+
+	// 3. WHIP publisher HTTP signaling (`POST /whip/cam_rtc` + Trickle ICE `PATCH`)
+	let pubId = webrtc_lite.DtlsIdentity.FromSeed(MakeV03Seed32(11u8), "whip-pub")
+	let subId = webrtc_lite.DtlsIdentity.FromSeed(MakeV03Seed32(12u8), "whep-sub")
+	let pubOffer = MakeV03OfferSdp(
+		"pubufrg1",
+		"pubpwd123456789012345678",
+		pubId.fingerprintSha256,
+		0xCAFE1001u32,
+		"sendonly",
+	)
+	let whipResp = match V03HttpExchange(hub.httpAddr, "POST", "/whip/cam_rtc", authHdrs, pubOffer) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(whipResp.statusLine.Contains("201 Created"), "WHIP POST should return 201 Created")
+	let whipLoc = V03ExtractHeader(whipResp.headers, "location")
+	let whipEtag = V03ExtractHeader(whipResp.headers, "etag")
+	t.Assert(whipLoc.StartsWith("/whip/pub-"))
+	t.Assert(whipEtag.Len() > 0)
+
+	let pubAnsSdp = match webrtc_lite.ParseSdp(String.FromBytes(whipResp.body.AsSlice())) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("ParseSdp WHIP answer failed: " + e.ToString())
+			return
+		}
+	}
+	let srvFp = pubAnsSdp.EffectiveFingerprint(0).value
+
+	// Trickle ICE PATCH with matching ETag -> 204 No Content
+	let patchHdrs = "Authorization: Bearer v03-whip-bearer-token\r\nContent-Type: application/trickle-ice-sdpfrag\r\nIf-Match: " +
+		whipEtag + "\r\n"
+	let patchResp = match V03HttpExchange(
+		hub.httpAddr,
+		"PATCH",
+		whipLoc,
+		patchHdrs,
+		"a=candidate:1 1 UDP 2130706431 127.0.0.1 55555 typ host\r\n",
+	) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(patchResp.statusLine.Contains("204 No Content"))
+
+	// 4. WHIP Publisher real UDP ICE-Lite + DTLS handshake
+	var pubSock = match net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer pubSock.Close()
+	pubSock.SetReadTimeout(time.Duration.FromMillis(3000))
+	let pubLocalAddr = match pubSock.LocalAddr() {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let pubTxId: Array[U8, 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+	let pubStun = match webrtc_lite.BuildIceBindingRequest(
+		pubTxId,
+		pubAnsSdp.EffectiveIceUfrag(0),
+		"pubufrg1",
+		pubAnsSdp.EffectiveIcePwd(0),
+		123456u32,
+		100u64,
+		true,
+	) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(pubSock.SendTo(pubStun.AsSlice(), gwSockAddr).IsOk())
+	let stunRx1: List[U8] = []
+	let sm1 = match pubSock.RecvFrom(stunRx1, 2048) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("WHIP STUN recv failed: " + e.ToString())
+			return
+		}
+	}
+	let mappedPub = match webrtc_lite.VerifyIceBindingResponse(stunRx1.AsSlice()[0..sm1.n], pubTxId, pubAnsSdp.EffectiveIcePwd(0)) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(mappedPub.Eq(SocketAddrToStunAddr(pubLocalAddr)))
+
+	let pubSessId = whipLoc.Slice(6, whipLoc.Len())
+	var pubDtls = match webrtc_lite.DtlsTransport.New(
+		.Client,
+		pubId,
+		MakeV03Seed32(21u8),
+		.Some(srvFp),
+		[webrtc_lite.SRTP_PROFILE_AEAD_AES_128_GCM],
+		MakeV03Seed32(22u8),
+		pubSessId.Bytes(),
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pubCh1 = match pubDtls.StartClientHandshake() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(pubSock.SendTo(pubCh1.AsSlice(), gwSockAddr).IsOk())
+	var pSteps: I64 = 0
+	for !pubDtls.IsConnected() && pSteps < 20 {
+		pSteps += 1
+		let rx: List[U8] = []
+		let m = match pubSock.RecvFrom(rx, 4096) {
+			.Ok(meta) => meta
+			.Err(e) => {
+				t.Fail("WHIP DTLS recv failed: " + e.ToString())
+				return
+			}
+		}
+		let outs = match pubDtls.HandleDatagram(rx.AsSlice()[0..m.n]) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("WHIP DTLS handle failed: " + e.ToString())
+				return
+			}
+		}
+		var oi: I64 = 0
+		for oi < outs.Len() {
+			t.Assert(pubSock.SendTo(outs[oi].AsSlice(), gwSockAddr).IsOk())
+			oi += 1
+		}
+	}
+	t.Assert(pubDtls.IsConnected())
+
+	// 5. WHEP subscriber HTTP signaling (`POST /whep/cam_rtc`) + real UDP ICE-Lite + DTLS handshake
+	let subOffer = MakeV03OfferSdp(
+		"subufrg2",
+		"subpwd123456789012345678",
+		subId.fingerprintSha256,
+		0xCAFE2002u32,
+		"recvonly",
+	)
+	let whepResp = match V03HttpExchange(hub.httpAddr, "POST", "/whep/cam_rtc", authHdrs, subOffer) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(whepResp.statusLine.Contains("201 Created"), "WHEP POST should return 201 Created")
+	let whepLoc = V03ExtractHeader(whepResp.headers, "location")
+	t.Assert(whepLoc.StartsWith("/whep/sub-"))
+	let subAnsSdp = match webrtc_lite.ParseSdp(String.FromBytes(whepResp.body.AsSlice())) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("ParseSdp WHEP answer failed: " + e.ToString())
+			return
+		}
+	}
+
+	var subSock = match net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer subSock.Close()
+	subSock.SetReadTimeout(time.Duration.FromMillis(3000))
+
+	let subTxId: Array[U8, 12] = [
+		21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+	]
+	let subStun = match webrtc_lite.BuildIceBindingRequest(
+		subTxId,
+		subAnsSdp.EffectiveIceUfrag(0),
+		"subufrg2",
+		subAnsSdp.EffectiveIcePwd(0),
+		123456u32,
+		200u64,
+		true,
+	) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(subSock.SendTo(subStun.AsSlice(), gwSockAddr).IsOk())
+	let stunRx2: List[U8] = []
+	let sm2 = match subSock.RecvFrom(stunRx2, 2048) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("WHEP STUN recv failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(webrtc_lite.VerifyIceBindingResponse(stunRx2.AsSlice()[0..sm2.n], subTxId, subAnsSdp.EffectiveIcePwd(0))
+		.IsOk())
+
+	let subSessId = whepLoc.Slice(6, whepLoc.Len())
+	var subDtls = match webrtc_lite.DtlsTransport.New(
+		.Client,
+		subId,
+		MakeV03Seed32(31u8),
+		.Some(srvFp),
+		[webrtc_lite.SRTP_PROFILE_AEAD_AES_128_GCM],
+		MakeV03Seed32(32u8),
+		subSessId.Bytes(),
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let subCh1 = match subDtls.StartClientHandshake() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(subSock.SendTo(subCh1.AsSlice(), gwSockAddr).IsOk())
+	var sSteps: I64 = 0
+	for !subDtls.IsConnected() && sSteps < 20 {
+		sSteps += 1
+		let rx: List[U8] = []
+		let m = match subSock.RecvFrom(rx, 4096) {
+			.Ok(meta) => meta
+			.Err(e) => {
+				t.Fail("WHEP DTLS recv failed: " + e.ToString())
+				return
+			}
+		}
+		let outs = match subDtls.HandleDatagram(rx.AsSlice()[0..m.n]) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("WHEP DTLS handle failed: " + e.ToString())
+				return
+			}
+		}
+		var oi: I64 = 0
+		for oi < outs.Len() {
+			t.Assert(subSock.SendTo(outs[oi].AsSlice(), gwSockAddr).IsOk())
+			oi += 1
+		}
+	}
+	t.Assert(subDtls.IsConnected())
+
+	// Wait briefly until both sessions report srtpReady on gateway
+	var wReady: I64 = 0
+	for wReady < 1000 {
+		if rtcGw.Stats().srtpReadySessions >= 2 {
+			break
+		}
+		time.SleepMillis(10)
+		wReady += 10
+	}
+	t.Equal(rtcGw.Stats().srtpReadySessions, 2)
+
+	// 6. Send H.264 SPS + PPS + IDR over live SRTP from WHIP publisher -> verify WHEP SRTP fanout AND Hub FLV!
+	let pubExp = match pubDtls.ExportSrtpKeyingMaterial() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var pubSrtp = match webrtc_lite.SrtpContext.New(.AeadAes128Gcm, pubExp.clientMasterKey.AsSlice(), pubExp.clientMasterSalt.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let subExp = match subDtls.ExportSrtpKeyingMaterial() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// WHEP client decrypts packets encrypted by server's send key (`serverMasterKey`/`serverMasterSalt`)
+	var subSrtpRecv = match webrtc_lite.SrtpContext.New(.AeadAes128Gcm, subExp.serverMasterKey.AsSlice(), subExp.serverMasterSalt.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let nalus: List[List[U8]] = [
+		[0x67u8, 0x42u8, 0x00u8, 0x1Eu8],
+		[0x68u8, 0xCEu8, 0x3Cu8, 0x80u8],
+		[0x65u8, 0x88u8, 0x84u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8],
+	]
+	var ni: I64 = 0
+	for ni < nalus.Len() {
+		let rtp = webrtc_lite.EncodeRtpPacket(webrtc_lite.RtpPacket{
+			marker: ni == nalus.Len() - 1
+			payloadType: 96u8
+			seq: (ni + 1) as U16
+			timestamp: ((ni + 1) * 3000) as U32
+			ssrc: 0xCAFE1001u32
+			payload: nalus[ni]
+		})
+		let srtp = match pubSrtp.ProtectRtp(rtp.AsSlice()) {
+			.Ok(p) => p
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Assert(pubSock.SendTo(srtp.AsSlice(), gwSockAddr).IsOk())
+
+		// WHEP subscriber receives re-encrypted SRTP packet over real UDP!
+		let subRx: List[U8] = []
+		let subMeta = match subSock.RecvFrom(subRx, 4096) {
+			.Ok(m) => m
+			.Err(e) => {
+				t.Fail("WHEP SRTP fanout recv failed: " + e.ToString())
+				return
+			}
+		}
+		let plain = match subSrtpRecv.UnprotectRtp(subRx.AsSlice()[0..subMeta.n]) {
+			.Ok(p) => p
+			.Err(e) => {
+				t.Fail("WHEP SRTP unprotect failed: " + e.ToString())
+				return
+			}
+		}
+		let decRtp = match webrtc_lite.DecodeRtpPacket(plain.AsSlice()) {
+			.Ok(p) => p
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(decRtp.payload.Len(), nalus[ni].Len())
+		var bi: I64 = 0
+		for bi < nalus[ni].Len() {
+			t.Equal(decRtp.payload[bi], nalus[ni][bi])
+			bi += 1
+		}
+		ni += 1
+	}
+
+	let rStats = rtcGw.Stats()
+	t.Equal(rStats.ingestedRtpPackets, 3)
+	t.Equal(rStats.fannedOutSrtpPackets, 3)
+	t.Equal(rStats.bridgedHubFrames, 3)
+
+	// Verify WHIP media ALSO landed in Hub `StreamRegistry` and is playable over HTTP-FLV!
+	let flvResp = match V03HttpExchange(hub.httpAddr, "GET", "/live/cam_rtc.flv", "", "") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(flvResp.statusLine.Contains("200 OK"))
+	t.Assert(flvResp.body.Len() > 13 && flvResp.body[0] == b'F' && flvResp.body[1] == b'L' && flvResp.body[2] == b'V')
+
+	// 7. DELETE teardown of WHEP & WHIP sessions over HTTP -> 200 OK
+	let delHdrs = "Authorization: Bearer v03-whip-bearer-token\r\n"
+	let delSub = match V03HttpExchange(hub.httpAddr, "DELETE", whepLoc, delHdrs, "") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(delSub.statusLine.Contains("200 OK"))
+	let delPub = match V03HttpExchange(hub.httpAddr, "DELETE", whipLoc, delHdrs, "") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(delPub.statusLine.Contains("200 OK"))
+	t.Equal(rtcGw.Stats().activeSessions, 0)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV03ZeroCdnStudioConsoleCspNonceSvgIconsChartAndXss(t: ^testing.Test) {
+	var cfg = HubServerConfig.Default()
+	cfg.httpListenAddr = "127.0.0.1:0"
+	cfg.rtmpListenAddr = "127.0.0.1:0"
+	cfg.rtspListenAddr = "127.0.0.1:0"
+	var hub = match HubServer.Start(cfg) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer hub.Stop()
+
+	// 1. Fetch live studio console `GET /` and verify strict CSP nonce & zero external CDNs
+	let resp = match V03HttpExchange(hub.httpAddr, "GET", "/", "", "") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(resp.statusLine.Contains("200 OK"))
+	let csp = V03ExtractHeader(resp.headers, "content-security-policy")
+	t.Assert(csp.Contains("default-src 'none'"), "CSP must deny default-src")
+	t.Assert(csp.Contains("style-src 'nonce-"), "CSP must enforce style-src nonce")
+	t.Assert(!csp.Contains("unsafe-inline"), "CSP must not permit unsafe-inline")
+	t.Assert(!csp.Contains("unsafe-eval"), "CSP must not permit unsafe-eval")
+
+	let noncePrefix = "style-src 'nonce-"
+	let nStart = match csp.IndexOf(noncePrefix) {
+		.Some(idx) => idx + noncePrefix.Len()
+		.None => {
+			t.Fail("missing nonce in CSP: " + csp)
+			return
+		}
+	}
+	let rest = csp.Slice(nStart, csp.Len())
+	let nEnd = match rest.IndexOf("'") {
+		.Some(idx) => idx
+		.None => {
+			t.Fail("unterminated nonce in CSP")
+			return
+		}
+	}
+	let nonceVal = rest.Slice(0, nEnd)
+	t.Assert(nonceVal.Len() >= 16, "CSP nonce must be >= 16 chars")
+
+	let html = String.FromBytes(resp.body.AsSlice())
+	t.Assert(html.Contains("<style nonce=\"" + nonceVal + "\">"), "HTML <style nonce> must match CSP header")
+	t.Assert(!html.Contains("cdn.jsdelivr.net") && !html.Contains("unpkg.com") && !html.Contains("fonts.googleapis.com"))
+	t.Assert(html.Contains("<svg"), "studio console must embed inline SVG icons & charts")
+	t.Assert(html.Contains(#"data-icon="camera""#), "studio console must embed icons package camera vector")
+	t.Assert(html.Contains(#"data-icon="radio""#), "studio console must embed icons package radio vector")
+	t.Assert(html.Contains(#"data-icon="video""#), "studio console must embed icons package video vector")
+	t.Assert(html.Contains(#"data-icon="shield-check""#), "studio console must embed icons package shield-check vector")
+	t.Assert(html.Contains("Live Stream Telemetry"), "studio console must embed chart package stream telemetry SVG")
+	t.Assert(
+		html.Contains("IoT Telemetry &amp; Surveillance Overview") || html.Contains("IoT Telemetry"),
+		"studio console must embed chart package IoT telemetry SVG",
+	)
+
+	// 2. Verify `SanitizeStudioSvg` (`svg.SanitizeSvg`) strips script, event handlers, foreignObject, external href
+	let hostileSvg = #"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" onload="alert(1)"><script>evil()</script><foreignObject><b>x</b></foreignObject><a href="https://evil.test/steal"><path d="M0 0h24" onclick="hack()"/></a></svg>"#
+	let cleanSvg = SanitizeStudioSvg(hostileSvg)
+	t.Assert(cleanSvg.Contains("<svg"))
+	t.Assert(!cleanSvg.Contains("<script"))
+	t.Assert(!cleanSvg.Contains("onload"))
+	t.Assert(!cleanSvg.Contains("onclick"))
+	t.Assert(!cleanSvg.Contains("foreignObject"))
+	t.Assert(!cleanSvg.Contains("evil.test"))
+
+	// 3. Hostile caller-supplied CSP nonce cannot break out of `<style nonce="...">` attribute
+	let reg = StreamRegistry.New()
+	let dm = DanmakuHub.New(3, 5000)
+	let emptyCams: List[RegisteredCamera] = []
+	let emptyAlarms: List[AlarmEvent] = []
+	let sum = TelemetrySummary{
+		totalPoints: 10
+		lastValue: 25.0
+		minValue: 20.0
+		maxValue: 30.0
+		avgValue: 25.0
+		compressionRatio: 2.0
+		alarmCount: 0
+	}
+	let hostileNonce = #"" ><script>alert(1)</script><style nonce=""#
+	let injectedHtml = RenderStudioDashboardHtmlWithNonce(
+		hostileNonce,
+		reg,
+		dm,
+		emptyCams.AsSlice(),
+		sum,
+		emptyAlarms.AsSlice(),
+	)
+	t.Assert(!injectedHtml.Contains("<script>alert(1)</script>"), "malicious CSP nonce must be rejected/replaced")
+}

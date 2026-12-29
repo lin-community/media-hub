@@ -2,6 +2,8 @@
 
 @file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 
+import std.net
+import webrtc_lite
 import iot_media_hub.ingest
 import iot_media_hub.iot
 import iot_media_hub.server
@@ -9,6 +11,9 @@ import iot_media_hub.tls as hub_tls
 
 // --- ingest (network) ---
 pub type UdpRtpMediaReceiver = ingest.UdpRtpMediaReceiver
+pub type Gb28181BridgeStats = ingest.Gb28181BridgeStats
+pub type Gb28181BridgeConfig = ingest.Gb28181BridgeConfig
+pub type Gb28181TcpHubBridge = ingest.Gb28181TcpHubBridge
 
 // --- iot (network) ---
 pub const MAX_MQTT_CONTROL_LOG: I64 = iot.MAX_MQTT_CONTROL_LOG
@@ -20,6 +25,15 @@ pub type IotMqttHub = iot.IotMqttHub
 pub type HubServerConfig = server.HubServerConfig
 pub type HubState = server.HubState
 pub type HubServer = server.HubServer
+pub type HubWebRtcUdpGateway = server.HubWebRtcUdpGateway
+
+pub fun SocketAddrToStunAddr(sa: net.SocketAddr) -> webrtc_lite.StunAddr {
+	server.SocketAddrToStunAddr(sa)
+}
+
+pub fun StunAddrToSocketAddr(sa: webrtc_lite.StunAddr) -> net.SocketAddr {
+	server.StunAddrToSocketAddr(sa)
+}
 
 // --- tls ---
 pub type HubTlsConfig = hub_tls.HubTlsConfig

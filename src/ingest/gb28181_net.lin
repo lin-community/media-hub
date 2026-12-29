@@ -1,0 +1,222 @@
+//! Live TCP/TLS/TLCP GB/T 28181 SIP & RFC 4571 RTP/MPEG-PS hub bridge powered by
+//! `gb28181.GbSipTcpServer` and `gb28181.GbRtpTcpReceiver`, feeding directly into `HubState.registry`.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import gb28181
+import std.sync
+import std.time
+import iot_media_hub.core as hub_core
+import iot_media_hub.server
+
+/// Snapshot of live GB/T 28181 TCP platform & MPEG-PS ingest activity.
+pub struct Gb28181BridgeStats {
+	pub registeredDevices: I64
+	pub activeSipSessions: I64
+	pub rtpPacketsIngested: I64
+	pub nalusPublished: I64
+}
+
+/// Configuration for `Gb28181TcpHubBridge`.
+pub struct Gb28181BridgeConfig {
+	pub serverId: String
+	pub realm: String
+	pub defaultPassword: String
+	pub nonceSecret: String
+	pub listenHost: String
+	pub sipPort: U16
+	pub rtpPort: U16
+	pub targetStreamId: String
+	pub digestAlgorithm: gb28181.DigestAlgorithm = .Sm3
+	pub security: gb28181.ServerTransportSecurity = .Plain
+}
+
+def Gb28181BridgeConfig {
+	pub fun DefaultSm3(listenHost: String, targetStreamId: String) -> Gb28181BridgeConfig {
+		Gb28181BridgeConfig{
+			serverId: "34020000002000000001"
+			realm: "3402000000"
+			defaultPassword: "gb28181-sm3-password"
+			nonceSecret: "iot-media-hub-gb28181-sm3-secret-2026"
+			listenHost: listenHost
+			sipPort: 0u16
+			rtpPort: 0u16
+			targetStreamId: targetStreamId
+			digestAlgorithm: .Sm3
+			security: .Plain
+		}
+	}
+}
+
+/// Live GB/T 28181 TCP SIP + RFC 4571 RTP/MPEG-PS bridge wired into `HubState.registry`.
+pub struct Gb28181TcpHubBridge {
+	pub sipPort: U16
+	pub rtpPort: U16
+	pub targetStreamId: String
+	sipServer: gb28181.GbSipTcpServer
+	rtpReceiver: gb28181.GbRtpTcpReceiver
+	sipState: ^sync.RwLock[Gb28181SipServer]
+	psBridge: ^sync.RwLock[GbRtpPsIngestBridge]
+	hubState: ^sync.RwLock[server.HubState]
+}
+
+def Gb28181TcpHubBridge {
+	/// Starts real `gb28181.GbSipTcpServer` + `gb28181.GbRtpTcpReceiver` listeners
+	/// (supporting Plain TCP, TLS 1.3, or GM/T 0024 TLCP 1.1) feeding `hubState.registry`.
+	pub fun Start(
+		cfg: Gb28181BridgeConfig,
+		hubState: ^sync.RwLock[server.HubState],
+	) -> Gb28181TcpHubBridge ! hub_core.HubError {
+		try hub_core.ValidateStreamId(cfg.targetStreamId)
+
+		let psBridge = box sync.RwLock[GbRtpPsIngestBridge].New(GbRtpPsIngestBridge.New())
+		let psRef = psBridge
+		let hsMediaRef = hubState
+		let sid = cfg.targetStreamId
+
+		var rtpRecv = gb28181.GbRtpTcpReceiver.New(gb28181.MAX_RFC4571_PACKET_BYTES, cfg.security) { _, pkt =>
+			_ = hsMediaRef.WithWrite((hst: ^server.HubState) => {
+				_ = psRef.WithWrite((pb: ^GbRtpPsIngestBridge) => {
+					_ = (*pb).IngestRtpPsPacket(pkt, sid, var hst.registry)
+					0
+				})
+				0
+			})
+		}
+		match rtpRecv.Listen(cfg.listenHost, cfg.rtpPort) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(hub_core.NewHubError(.ServerError, "gb28181 rtp listen failed: " + e.ToString()))
+		}
+		let boundRtpPort = rtpRecv.Port()
+
+		let sipCore = Gb28181SipServer.NewWithAlgorithm(
+			cfg.serverId,
+			cfg.realm,
+			"",
+			cfg.defaultPassword,
+			cfg.nonceSecret.Bytes(),
+			cfg.listenHost,
+			boundRtpPort,
+			cfg.digestAlgorithm,
+		)
+		let sipState = box sync.RwLock[Gb28181SipServer].New(sipCore)
+		let sipRef = sipState
+		let hsSipRef = hubState
+
+		var sipSrv = gb28181.GbSipTcpServer.New(gb28181.SipLimits.Default(), cfg.security) { sess, msg =>
+			match msg {
+				.Request(req) => {
+					let nowSec = time.NowNanos() / 1_000_000_000
+					let maybeResp = hsSipRef.WithWrite[?gb28181.SipResponse]((hst: ^server.HubState) => {
+						sipRef.WithWrite[?gb28181.SipResponse]((ss: ^Gb28181SipServer) => {
+							match (*ss).HandleGbRequest(req, sess.RemoteAddr(), nowSec, var hst.registry) {
+								.Ok(r) => .Some(r)
+								.Err(_) => .None
+							}
+						})
+					})
+					if let .Some(resp) = maybeResp {
+						_ = gb28181.SendSipOnSession(sess, .Response(resp))
+					}
+				}
+				.Response(resp) => {
+					if resp.statusCode == 200u16 {
+						let maybeAck = hsSipRef.WithWrite[?gb28181.SipRequest]((hst: ^server.HubState) => {
+							sipRef.WithWrite[?gb28181.SipRequest]((ss: ^Gb28181SipServer) => {
+								match (*ss).CompleteInviteOk(resp, var hst.registry) {
+									.Ok(ack) => .Some(ack)
+									.Err(_) => .None
+								}
+							})
+						})
+						if let .Some(ack) = maybeAck {
+							_ = gb28181.SendSipOnSession(sess, .Request(ack))
+						}
+					}
+				}
+			}
+		}
+		match sipSrv.Listen(cfg.listenHost, cfg.sipPort) {
+			.Ok(_) => {}
+			.Err(e) => {
+				rtpRecv.Shutdown()
+				return .Err(hub_core.NewHubError(.ServerError, "gb28181 sip listen failed: " + e.ToString()))
+			}
+		}
+		match rtpRecv.Start() {
+			.Ok(_) => {}
+			.Err(e) => {
+				sipSrv.Shutdown()
+				rtpRecv.Shutdown()
+				return .Err(hub_core.NewHubError(.ServerError, "gb28181 rtp start failed: " + e.ToString()))
+			}
+		}
+		match sipSrv.Start() {
+			.Ok(_) => {}
+			.Err(e) => {
+				sipSrv.Shutdown()
+				rtpRecv.Shutdown()
+				return .Err(hub_core.NewHubError(.ServerError, "gb28181 sip start failed: " + e.ToString()))
+			}
+		}
+
+		.Ok(Gb28181TcpHubBridge{
+			sipPort: sipSrv.Port()
+			rtpPort: boundRtpPort
+			targetStreamId: cfg.targetStreamId
+			sipServer: sipSrv
+			rtpReceiver: rtpRecv
+			sipState: sipState
+			psBridge: psBridge
+			hubState: hubState
+		})
+	}
+
+	/// Configures an explicit per-device SIP Digest password.
+	pub fun SetDevicePassword(self, deviceId: String, password: String) {
+		_ = self.sipState.WithWrite((ss: ^Gb28181SipServer) => {
+			(*ss).SetDevicePassword(deviceId, password)
+			0
+		})
+	}
+
+	/// Returns discovered MANSCDP Catalog channels for `deviceId`.
+	pub fun ListCatalogChannels(self, deviceId: String) -> List[gb28181.CatalogItem] {
+		self.sipState.WithRead((ss: ^Gb28181SipServer) => (*ss).ListCatalogChannels(deviceId))
+	}
+
+	/// Builds an outbound platform-initiated `INVITE` targeting `channelId` bound to this bridge's RTP port.
+	pub fun BuildMediaInvite(
+		self,
+		deviceId: String,
+		channelId: String,
+		ssrc10: String,
+		transport: gb28181.GbMediaTransport,
+	) -> gb28181.SipRequest ! hub_core.HubError {
+		self.sipState.WithWrite((ss: ^Gb28181SipServer) => {
+			(*ss).BuildMediaInvite(deviceId, channelId, ssrc10, transport)
+		})
+	}
+
+	/// Returns live bridge statistics.
+	pub fun Stats(self) -> Gb28181BridgeStats {
+		let sipPair = self.sipState.WithRead((ss: ^Gb28181SipServer) => { .((*ss).DeviceCount(), (*ss).ActiveSessionCount()) })
+		let psPair = self.psBridge.WithRead((pb: ^GbRtpPsIngestBridge) => { .(pb.rtpPacketsIngested, pb.nalusPublished) })
+		Gb28181BridgeStats{
+			registeredDevices: sipPair.0
+			activeSipSessions: sipPair.1
+			rtpPacketsIngested: psPair.0
+			nalusPublished: psPair.1
+		}
+	}
+
+	/// Gracefully stops both GB/T 28181 TCP SIP and RTP/MPEG-PS servers.
+	pub fun Stop(var self) {
+		self.sipServer.Shutdown()
+		self.rtpReceiver.Shutdown()
+		_ = self.sipState.WithWrite((ss: ^Gb28181SipServer) => {
+			(*ss).Close()
+			0
+		})
+	}
+}

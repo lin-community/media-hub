@@ -13,6 +13,8 @@ import iot_media_hub.core as hub_core
 import iot_media_hub.iot as hub_iot
 import iot_media_hub.media
 import iot_media_hub.web
+import iot_media_hub.webrtc as hub_webrtc
+import webrtc_lite
 
 /// Hard bounds on inbound HTTP/RTMP/RTSP frames per connection.
 internal const MAX_HTTP_REQ_BYTES: I64 = 65536
@@ -30,6 +32,8 @@ pub struct HubServerConfig {
 	pub alarmThreshold: F64
 	pub danmakuBurst: I64
 	pub danmakuRefillMs: I64
+	pub whipBearerToken: String = "hub-whip-secret"
+	pub webrtcIcePort: U16 = 34780u16
 }
 
 def HubServerConfig {
@@ -44,15 +48,18 @@ def HubServerConfig {
 			alarmThreshold: 50.0
 			danmakuBurst: 3
 			danmakuRefillMs: 10000
+			whipBearerToken: "hub-whip-secret"
+			webrtcIcePort: 34780u16
 		}
 	}
 }
 
-/// Shared lock-guarded state accessed concurrently by HTTP, RTMP, and RTSP listeners.
+/// Shared lock-guarded state accessed concurrently by HTTP, RTMP, RTSP, GB28181, and WebRTC listeners.
 pub struct HubState {
 	pub registry: media.StreamRegistry
 	pub danmaku: hub_iot.DanmakuHub
 	pub iot: hub_iot.IotGateway
+	pub webrtc: hub_webrtc.WebRtcHubAdapter
 	pub rtspAuth: rtsp.DigestAuthenticator
 	pub rtspUser: String
 	pub rtspPass: String
@@ -108,6 +115,7 @@ def HubServer {
 			registry: reg
 			danmaku: hub_iot.DanmakuHub.New(cfg.danmakuBurst, cfg.danmakuRefillMs)
 			iot: iot
+			webrtc: hub_webrtc.WebRtcHubAdapter.New(hub_webrtc.WebRtcHubConfig.Default(cfg.whipBearerToken, cfg.webrtcIcePort))
 			rtspAuth: rtsp.DigestAuthenticator.New("iot-media-hub", cfg.rtspSecret.Bytes())
 			rtspUser: cfg.rtspUser
 			rtspPass: cfg.rtspPass
@@ -186,6 +194,7 @@ def HubServer {
 		self.rtspListener.Close()
 		_ = self.state.WithWrite((st: ^HubState) => {
 			st.rtspAuth.Close()
+			st.webrtc.Close()
 			0
 		})
 	}
@@ -256,11 +265,12 @@ internal fun FindCrlf2(buf: Slice[U8]) -> I64 {
 	-1
 }
 
-fun WriteHttpResponse(
+fun WriteHttpResponseWithSecHeaders(
 	var conn: net.TcpStream,
 	status: String,
 	contentType: String,
 	body: Slice[U8],
+	secHdrs: List[struct(String, String)],
 	extraHeader: String,
 ) {
 	let sb = StringBuilder.WithCapacity(512)
@@ -271,7 +281,6 @@ fun WriteHttpResponse(
 	sb.Append("\r\nContent-Length: ")
 	sb.AppendI64(body.Len())
 	sb.Append("\r\nConnection: close\r\n")
-	let secHdrs = web.StudioSecurityHeaders()
 	var i: I64 = 0
 	for i < secHdrs.Len() {
 		sb.Append(secHdrs[i].0)
@@ -290,6 +299,16 @@ fun WriteHttpResponse(
 	if body.Len() > 0 {
 		_ = WriteAllTcp(var conn, body)
 	}
+}
+
+fun WriteHttpResponse(
+	var conn: net.TcpStream,
+	status: String,
+	contentType: String,
+	body: Slice[U8],
+	extraHeader: String,
+) {
+	WriteHttpResponseWithSecHeaders(var conn, status, contentType, body, web.StudioSecurityHeaders(), extraHeader)
 }
 
 fun ParseFormParam(body: String, key: String) -> String {
@@ -398,9 +417,11 @@ fun HandleHttpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
 	}
 
 	if path == "/" {
+		let nonce = web.GenerateStudioCspNonce()
 		let html = state.WithWrite((st: ^HubState) => {
 			let sum = st.iot.Summarize(0, 9223372036854775807)
-			web.RenderStudioDashboardHtml(
+			web.RenderStudioDashboardHtmlWithNonce(
+				nonce,
 				st.registry,
 				st.danmaku,
 				st.iot.cameras.AsSlice(),
@@ -408,7 +429,68 @@ fun HandleHttpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
 				st.iot.alarms.AsSlice(),
 			)
 		})
-		WriteHttpResponse(var conn, "200 OK", "text/html; charset=utf-8", html.Bytes(), "")
+		WriteHttpResponseWithSecHeaders(
+			var conn,
+			"200 OK",
+			"text/html; charset=utf-8",
+			html.Bytes(),
+			web.StudioSecurityHeadersWithNonce(nonce),
+			"",
+		)
+		return
+	}
+
+	// WebRTC-Lite WHIP (ingest) & WHEP (playback) HTTP signaling endpoints
+	if path == "/whip" || path.StartsWith("/whip/") || path == "/whep" || path.StartsWith("/whep/") {
+		var authHdr = ""
+		var ctHdr = ""
+		var ifMatchHdr = ""
+		var hi: I64 = 1
+		for hi < lines.Len() {
+			let ln = lines[hi]
+			let low = ln.ToAsciiLower()
+			if low.StartsWith("authorization:") {
+				authHdr = ln.Slice(14, ln.Len()).Trim()
+			} else if low.StartsWith("content-type:") {
+				ctHdr = ln.Slice(13, ln.Len()).Trim()
+			} else if low.StartsWith("if-match:") {
+				ifMatchHdr = ln.Slice(9, ln.Len()).Trim()
+			}
+			hi += 1
+		}
+		let wReq = webrtc_lite.WhipHttpRequest{
+			method: method
+			path: path
+			authorization: authHdr
+			contentType: ctHdr
+			ifMatch: ifMatchHdr
+			body: bodyStr
+		}
+		let wResp = state.WithWrite((st: ^HubState) => st.webrtc.HandleHttp(wReq))
+		let extraSb = StringBuilder.WithCapacity(128)
+		if wResp.location.Len() > 0 {
+			extraSb.Append("Location: ")
+			extraSb.Append(wResp.location)
+		}
+		if wResp.etag.Len() > 0 {
+			if extraSb.Len() > 0 {
+				extraSb.Append("\r\n")
+			}
+			extraSb.Append("ETag: ")
+			extraSb.Append(wResp.etag)
+		}
+		let respCt = if wResp.contentType.Len() > 0 {
+			wResp.contentType
+		} else {
+			"text/plain"
+		}
+		WriteHttpResponse(
+			var conn,
+			wResp.status.ToString() + " " + wResp.reason,
+			respCt,
+			wResp.body.Bytes(),
+			extraSb.Build(),
+		)
 		return
 	}
 

@@ -1,0 +1,383 @@
+//! Pure Sans-IO WebRTC-Lite WHIP (ingest) & WHEP (playback) signaling + ICE/DTLS/SRTP/SFU
+//! adapter powered by `lin-community/webrtc-lite`, feeding live H.264 media simultaneously into
+//! WHEP subscribers and `iot-media-hub`'s `StreamRegistry` (HTTP-FLV / LL-HLS / Playable HLS `.ts`).
+
+import rtsp
+import std.strings
+import webrtc_lite
+import iot_media_hub.core
+import iot_media_hub.media
+
+/// Configuration for `WebRtcHubAdapter`.
+pub struct WebRtcHubConfig {
+	pub bearerToken: String
+	pub iceAddr: webrtc_lite.StunAddr
+	pub identity: webrtc_lite.DtlsIdentity
+	pub cookieSecret: Array[U8, 32]
+	pub preferredProfile: webrtc_lite.SrtpProfile = .AeadAes128Gcm
+	pub maxSessions: I64 = 64
+}
+
+def WebRtcHubConfig {
+	/// Builds a deterministic default WebRTC-Lite config (suitable for local/loopback startup).
+	pub fun Default(bearerToken: String, icePort: U16) -> WebRtcHubConfig {
+		var idSeed: Array[U8, 32] = Array.Zero()
+		var cookieSeed: Array[U8, 32] = Array.Zero()
+		var i: I64 = 0
+		for i < 32 {
+			idSeed[i] = (0x51 + i * 3 & 0xFF) as U8
+			cookieSeed[i] = (0xA3 + i * 5 & 0xFF) as U8
+			i += 1
+		}
+		WebRtcHubConfig{
+			bearerToken: bearerToken
+			iceAddr: webrtc_lite.StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, icePort)
+			identity: webrtc_lite.DtlsIdentity.FromSeed(idSeed, "iot-media-hub-webrtc")
+			cookieSecret: cookieSeed
+			preferredProfile: .AeadAes128Gcm
+			maxSessions: 64
+		}
+	}
+}
+
+/// Live telemetry snapshot for WebRTC WHIP/WHEP sessions and SFU fanout.
+pub struct WebRtcHubStats {
+	pub activeSessions: I64
+	pub whipPublishers: I64
+	pub whepSubscribers: I64
+	pub srtpReadySessions: I64
+	pub ingestedRtpPackets: I64
+	pub fannedOutSrtpPackets: I64
+	pub bridgedHubFrames: I64
+}
+
+/// Result of processing a single inbound UDP datagram (STUN / DTLS / SRTP / SRTCP).
+pub struct WebRtcPacketOutcome {
+	pub sessionId: String
+	pub repliesToSender: List[List[U8]]
+	pub sfuFanout: List[webrtc_lite.SfuFanoutPacket]
+	pub publisherFeedback: ?List[U8]
+	pub bridgedNalus: I64
+}
+
+/// Per-track RFC 6184 H.264 FU-A reassembly state for bridging WHIP RTP into `StreamRegistry`.
+struct H264TrackAssembler {
+	fuBuf: List[U8]
+	fuActive: Bool
+	fuTs: U32
+}
+
+def H264TrackAssembler {
+	fun New() -> H264TrackAssembler {
+		H264TrackAssembler{ fuBuf: List[U8].WithCapacity(2048); fuActive: false; fuTs: 0u32 }
+	}
+
+	/// Extracts a complete H.264 NALU from a decrypted RTP payload (single NALU 1..23 or RFC 6184 FU-A 28).
+	fun IngestRtpPayload(var self, rtpTs: U32, payload: Slice[U8]) -> ?List[U8] {
+		if payload.Len() == 0 {
+			return .None
+		}
+		let nalType = payload[0] & 0x1Fu8
+		if nalType >= 1u8 && nalType <= 23u8 {
+			if payload.Len() > rtsp.MAX_NALU_BYTES {
+				return .None
+			}
+			self.fuActive = false
+			self.fuBuf.Clear()
+			let out = List[U8].WithCapacity(payload.Len())
+			out.AppendSlice(payload)
+			return .Some(out)
+		}
+		if nalType == rtsp.H264_NALU_FU_A && payload.Len() >= 2 {
+			let fuInd = payload[0]
+			let fuHdr = payload[1]
+			let isStart = (fuHdr & 0x80u8) != 0u8
+			let isEnd = (fuHdr & 0x40u8) != 0u8
+			let origHdr = (fuInd & 0xE0u8) | (fuHdr & 0x1Fu8)
+			let frag = payload[2..payload.Len()]
+			if isStart {
+				self.fuBuf.Clear()
+				self.fuBuf.Push(origHdr)
+				if frag.Len() <= rtsp.MAX_NALU_BYTES - 1 {
+					self.fuBuf.AppendSlice(frag)
+					self.fuActive = true
+					self.fuTs = rtpTs
+				}
+			} else if self.fuActive && self.fuTs == rtpTs {
+				if rtsp.MAX_NALU_BYTES - self.fuBuf.Len() >= frag.Len() {
+					self.fuBuf.AppendSlice(frag)
+				} else {
+					self.fuActive = false
+					self.fuBuf.Clear()
+					return .None
+				}
+			} else {
+				return .None
+			}
+			if isEnd && self.fuActive {
+				let done = List[U8].WithCapacity(self.fuBuf.Len())
+				done.AppendSlice(self.fuBuf.AsSlice())
+				self.fuBuf.Clear()
+				self.fuActive = false
+				return .Some(done)
+			}
+		}
+		.None
+	}
+}
+
+/// Sans-IO WebRTC-Lite WHIP/WHEP adapter wired directly into `iot-media-hub`'s `StreamRegistry`.
+pub struct WebRtcHubAdapter {
+	pub server: webrtc_lite.WhipWhepServer
+	pub ingestedRtpPackets: I64
+	pub fannedOutSrtpPackets: I64
+	pub bridgedHubFrames: I64
+	assemblers: Map[String, H264TrackAssembler]
+}
+
+fun MapWebRtcErr(e: webrtc_lite.WebRtcError) -> core.HubError {
+	match e.kind {
+		.Unauthorized => core.NewHubError(.AuthFailed, e.ToString())
+		.AuthFailed => core.NewHubError(.AuthFailed, e.ToString())
+		.ReplayDetected => core.NewHubError(.ReplayDetected, e.ToString())
+		.RateLimited => core.NewHubError(.RateLimited, e.ToString())
+		.NotFound => core.NewHubError(.StreamNotFound, e.ToString())
+		_ => core.NewHubError(.InvalidPacket, e.ToString())
+	}
+}
+
+fun MakeWhipBadRequest(msg: String) -> webrtc_lite.WhipHttpResponse {
+	webrtc_lite.WhipHttpResponse{
+		status: 400
+		reason: "Bad Request"
+		contentType: "text/plain"
+		location: ""
+		etag: ""
+		body: msg
+	}
+}
+
+def WebRtcHubAdapter {
+	/// Constructs a new `WebRtcHubAdapter` wrapping `webrtc_lite.WhipWhepServer`.
+	pub fun New(cfg: WebRtcHubConfig) -> WebRtcHubAdapter {
+		let srv = webrtc_lite.WhipWhepServer.New(webrtc_lite.WhipWhepConfig{
+			bearerToken: cfg.bearerToken
+			iceAddr: cfg.iceAddr
+			identity: cfg.identity
+			cookieSecret: cfg.cookieSecret
+			preferredProfile: cfg.preferredProfile
+			maxSessions: cfg.maxSessions
+		})
+		WebRtcHubAdapter{
+			server: srv
+			ingestedRtpPackets: 0
+			fannedOutSrtpPackets: 0
+			bridgedHubFrames: 0
+			assemblers: [:]
+		}
+	}
+
+	/// Updates the advertised ICE-Lite host candidate address (used when binding an ephemeral `:0` UDP port).
+	pub fun SetIceAddr(var self, addr: webrtc_lite.StunAddr) {
+		self.server.config.iceAddr = addr
+	}
+
+	/// Handles WHIP (`POST/PATCH/DELETE /whip[/*]`) and WHEP (`POST/PATCH/DELETE /whep[/*]`) HTTP signaling.
+	/// Strictly validates stream IDs on `POST` creation before delegating to `webrtc_lite.WhipWhepServer`.
+	pub fun HandleHttp(var self, req: webrtc_lite.WhipHttpRequest) -> webrtc_lite.WhipHttpResponse {
+		if req.method == "POST" {
+			if req.path.StartsWith("/whip/") && req.path.Len() > 6 {
+				let sid = req.path.Slice(6, req.path.Len())
+				if core.ValidateStreamId(sid).IsErr() {
+					return MakeWhipBadRequest("invalid WHIP stream id")
+				}
+			} else if req.path.StartsWith("/whep/") && req.path.Len() > 6 {
+				let sid = req.path.Slice(6, req.path.Len())
+				if core.ValidateStreamId(sid).IsErr() {
+					return MakeWhipBadRequest("invalid WHEP stream id")
+				}
+			}
+		}
+		self.server.HandleHttp(req)
+	}
+
+	/// Resolves the target session ID for an inbound UDP datagram (by STUN `USERNAME` or verified ICE peer).
+	pub fun ResolveSessionForDatagram(self, pkt: Slice[U8], peer: webrtc_lite.StunAddr) -> ?String {
+		if webrtc_lite.IsStunPacket(pkt) {
+			if let .Ok(stun) = webrtc_lite.ParseStunMessage(pkt, .None, false, false) {
+				if let .Some(uname) = stun.username {
+					var i: I64 = 0
+					for i < self.server.sessions.Len() {
+						let s = self.server.sessions[i]
+						if s.ice.localUfrag + ":" + s.ice.remoteUfrag == uname {
+							return .Some(s.id)
+						}
+						i += 1
+					}
+				}
+			}
+		}
+		var j: I64 = 0
+		for j < self.server.sessions.Len() {
+			if self.server.sessions[j].ice.IsPeerVerified(peer) {
+				return .Some(self.server.sessions[j].id)
+			}
+			j += 1
+		}
+		.None
+	}
+
+	/// Returns the verified/nominated ICE peer address for `sessionId` (used by UDP gateway for WHEP fanout).
+	pub fun SessionPeerAddr(self, sessionId: String) -> ?webrtc_lite.StunAddr {
+		var i: I64 = 0
+		for i < self.server.sessions.Len() {
+			if self.server.sessions[i].id == sessionId {
+				match self.server.sessions[i].ice.nominatedPeer {
+					.Some(p) => return .Some(p)
+					.None => {
+						var pi: I64 = 0
+						for pi < self.server.sessions[i].ice.peers.Len() {
+							if self.server.sessions[i].ice.peers[pi].verified {
+								return .Some(self.server.sessions[i].ice.peers[pi].addr)
+							}
+							pi += 1
+						}
+						return .None
+					}
+				}
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Processes an inbound UDP datagram for `sessionId` via `webrtc_lite.WhipWhepServer.ProcessUdpPacket`.
+	/// For WHIP publisher SRTP packets, bridges decrypted H.264 NALUs directly into `registry` alongside SFU WHEP fanout!
+	pub fun ProcessUdpPacket(
+		var self,
+		sessionId: String,
+		pkt: Slice[U8],
+		peer: webrtc_lite.StunAddr,
+		var registry: media.StreamRegistry,
+	) -> WebRtcPacketOutcome ! core.HubError {
+		// Identify role & track before processing
+		var isWhipPub = false
+		var trackId = ""
+		var si: I64 = 0
+		for si < self.server.sessions.Len() {
+			if self.server.sessions[si].id == sessionId {
+				match self.server.sessions[si].role {
+					.WhipPublisher => {
+						isWhipPub = true
+					}
+					.WhepSubscriber => {}
+				}
+				trackId = self.server.sessions[si].trackId
+				break
+			}
+			si += 1
+		}
+
+		let res = match self.server.ProcessUdpPacket(sessionId, pkt, peer) {
+			.Ok(r) => r
+			.Err(e) => return .Err(MapWebRtcErr(e))
+		}
+
+		var bridged: I64 = 0
+		if isWhipPub && webrtc_lite.IsRtpOrRtcpPacket(pkt) && !webrtc_lite.IsRtcpPacket(pkt) && pkt.Len() >= 12 {
+			self.ingestedRtpPackets += 1
+			self.fannedOutSrtpPackets += res.sfuFanout.Len()
+			// Read 16-bit RTP seq from cleartext SRTP header (bytes 2..4) and look up decrypted RTP in SFU retxBuf
+			let seq = ((pkt[2] as U16) << 8u16) | (pkt[3] as U16)
+			var ti: I64 = 0
+			for ti < self.server.sfu.tracks.Len() {
+				if self.server.sfu.tracks[ti].trackId == trackId {
+					if let .Some(plainRtp) = self.server.sfu.tracks[ti].retxBuf.Lookup(seq) {
+						if let .Ok(rtpPkt) = webrtc_lite.DecodeRtpPacket(plainRtp.AsSlice()) {
+							var assembler = match self.assemblers.Get(trackId) {
+								.Some(a) => a
+								.None => H264TrackAssembler.New()
+							}
+							let maybeNalu = assembler.IngestRtpPayload(rtpPkt.timestamp, rtpPkt.payload.AsSlice())
+							self.assemblers.Set(trackId, assembler)
+							if let .Some(nalu) = maybeNalu {
+								let ptsMs = (rtpPkt.timestamp / 90u32) as U32
+								if registry.PublishNalu(trackId, ptsMs, nalu.AsSlice()).IsOk() {
+									bridged += 1
+									self.bridgedHubFrames += 1
+								}
+							}
+						}
+					}
+					break
+				}
+				ti += 1
+			}
+		}
+
+		.Ok(WebRtcPacketOutcome{
+			sessionId: sessionId
+			repliesToSender: res.repliesToSender
+			sfuFanout: res.sfuFanout
+			publisherFeedback: res.publisherFeedback
+			bridgedNalus: bridged
+		})
+	}
+
+	/// Auto-resolves `sessionId` by STUN `USERNAME` or verified peer and dispatches `ProcessUdpPacket`.
+	pub fun ProcessUdpByPeer(
+		var self,
+		pkt: Slice[U8],
+		peer: webrtc_lite.StunAddr,
+		var registry: media.StreamRegistry,
+	) -> WebRtcPacketOutcome ! core.HubError {
+		let sid = match self.ResolveSessionForDatagram(pkt, peer) {
+			.Some(id) => id
+			.None => return .Err(core.NewHubError(.StreamNotFound, "webrtc: no matching WHIP/WHEP session for peer"))
+		}
+		self.ProcessUdpPacket(sid, pkt, peer, var registry)
+	}
+
+	/// Returns current WebRTC WHIP/WHEP session and SFU fanout telemetry.
+	pub fun Stats(self) -> WebRtcHubStats {
+		var pubs: I64 = 0
+		var subs: I64 = 0
+		var ready: I64 = 0
+		var i: I64 = 0
+		for i < self.server.sessions.Len() {
+			let s = self.server.sessions[i]
+			match s.role {
+				.WhipPublisher => {
+					pubs += 1
+				}
+				.WhepSubscriber => {
+					subs += 1
+				}
+			}
+			if s.srtpReady {
+				ready += 1
+			}
+			i += 1
+		}
+		WebRtcHubStats{
+			activeSessions: self.server.sessions.Len()
+			whipPublishers: pubs
+			whepSubscribers: subs
+			srtpReadySessions: ready
+			ingestedRtpPackets: self.ingestedRtpPackets
+			fannedOutSrtpPackets: self.fannedOutSrtpPackets
+			bridgedHubFrames: self.bridgedHubFrames
+		}
+	}
+
+	/// Scrubs all active DTLS/SRTP key material cleanly on shutdown.
+	pub fun Close(var self) {
+		var i: I64 = 0
+		for i < self.server.sessions.Len() {
+			self.server.sessions[i].dtls.Zeroize()
+			i += 1
+		}
+		self.server.sessions.Clear()
+		self.assemblers.Clear()
+	}
+}
