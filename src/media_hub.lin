@@ -20,8 +20,8 @@ import player
 import rtsp
 
 // --- core ---
-pub type HubErrorKind = hub_core.HubErrorKind
-pub type HubError = hub_core.HubError
+pub alias HubErrorKind = hub_core.HubErrorKind
+pub alias HubError = hub_core.HubError
 
 pub fun NewHubError(kind: HubErrorKind, message: String) -> HubError {
 	hub_core.NewHubError(kind, message)
@@ -72,16 +72,16 @@ pub const MAX_SUB_QUEUE_FRAMES: I64 = media.MAX_SUB_QUEUE_FRAMES
 pub const MAX_HLS_SEGMENTS: I64 = media.MAX_HLS_SEGMENTS
 pub const MAX_USED_TOKEN_NONCES: I64 = media.MAX_USED_TOKEN_NONCES
 
-pub type MpegTsMuxer = media.MpegTsMuxer
-pub type PublishTokenAuth = media.PublishTokenAuth
-pub type MediaSample = media.MediaSample
-pub type StreamSubscriber = media.StreamSubscriber
-pub type LlHlsPart = media.LlHlsPart
-pub type LlHlsSegment = media.LlHlsSegment
-pub type LiveStream = media.LiveStream
-pub type StreamRegistry = media.StreamRegistry
-pub type Vp8VideoCodec = media.Vp8VideoCodec
-pub type DesktopPlayerConsole = media.DesktopPlayerConsole
+pub alias MpegTsMuxer = media.MpegTsMuxer
+pub alias PublishTokenAuth = media.PublishTokenAuth
+pub alias MediaSample = media.MediaSample
+pub alias StreamSubscriber = media.StreamSubscriber
+pub alias LlHlsPart = media.LlHlsPart
+pub alias LlHlsSegment = media.LlHlsSegment
+pub alias LiveStream = media.LiveStream
+pub alias StreamRegistry = media.StreamRegistry
+pub alias Vp8VideoCodec = media.Vp8VideoCodec
+pub alias DesktopPlayerConsole = media.DesktopPlayerConsole
 
 pub fun Crc32Mpeg2(data: Slice[U8]) -> U32 {
 	media.Crc32Mpeg2(data)
@@ -109,15 +109,15 @@ pub const MAX_RTP_REORDER_WINDOW: I64 = ingest.MAX_RTP_REORDER_WINDOW
 pub const MAX_MPEG_PS_BYTES: I64 = ingest.MAX_MPEG_PS_BYTES
 pub const MAX_MPEG_PS_PACKETS: I64 = ingest.MAX_MPEG_PS_PACKETS
 
-pub type RtpSessionStats = ingest.RtpSessionStats
-pub type RtpReceiverSession = ingest.RtpReceiverSession
-pub type DemuxedPsFrame = ingest.DemuxedPsFrame
-pub type GbRtpPsIngestBridge = ingest.GbRtpPsIngestBridge
-pub type GbSipDialogState = ingest.GbSipDialogState
-pub type GbRegisteredDevice = ingest.GbRegisteredDevice
-pub type GbSipSession = ingest.GbSipSession
-pub type GbSipResponse = ingest.GbSipResponse
-pub type Gb28181SipServer = ingest.Gb28181SipServer
+pub alias RtpSessionStats = ingest.RtpSessionStats
+pub alias RtpReceiverSession = ingest.RtpReceiverSession
+pub alias DemuxedPsFrame = ingest.DemuxedPsFrame
+pub alias GbRtpPsIngestBridge = ingest.GbRtpPsIngestBridge
+pub alias GbSipDialogState = ingest.GbSipDialogState
+pub alias GbRegisteredDevice = ingest.GbRegisteredDevice
+pub alias GbSipSession = ingest.GbSipSession
+pub alias GbSipResponse = ingest.GbSipResponse
+pub alias Gb28181SipServer = ingest.Gb28181SipServer
 
 pub fun SplitAnnexBNalus(data: Slice[U8]) -> List[List[U8]] {
 	ingest.SplitAnnexBNalus(data)
@@ -145,14 +145,14 @@ pub const MAX_TRACKED_DANMAKU_USERS: I64 = iot.MAX_TRACKED_DANMAKU_USERS
 pub const MAX_DANMAKU_HISTORY: I64 = iot.MAX_DANMAKU_HISTORY
 pub const MAX_DANMAKU_TEXT_BYTES: I64 = iot.MAX_DANMAKU_TEXT_BYTES
 
-pub type RegisteredCamera = iot.RegisteredCamera
-pub type AlarmEvent = iot.AlarmEvent
-pub type TelemetrySummary = iot.TelemetrySummary
-pub type MqttLiteTelemetry = iot.MqttLiteTelemetry
-pub type IotGateway = iot.IotGateway
-pub type CoHostFecLink = iot.CoHostFecLink
-pub type DanmakuMsg = iot.DanmakuMsg
-pub type DanmakuHub = iot.DanmakuHub
+pub alias RegisteredCamera = iot.RegisteredCamera
+pub alias AlarmEvent = iot.AlarmEvent
+pub alias TelemetrySummary = iot.TelemetrySummary
+pub alias MqttLiteTelemetry = iot.MqttLiteTelemetry
+pub alias IotGateway = iot.IotGateway
+pub alias CoHostFecLink = iot.CoHostFecLink
+pub alias DanmakuMsg = iot.DanmakuMsg
+pub alias DanmakuHub = iot.DanmakuHub
 
 pub fun BuildModbusRtuHoldingResponse(unitId: U8, rawReg: U16) -> List[U8] {
 	iot.BuildModbusRtuHoldingResponse(unitId, rawReg)
@@ -163,10 +163,10 @@ pub fun ParseMqttLitePublish(buf: Slice[U8]) -> MqttLiteTelemetry ! HubError {
 }
 
 // --- webrtc ---
-pub type WebRtcHubConfig = hub_webrtc.WebRtcHubConfig
-pub type WebRtcHubStats = hub_webrtc.WebRtcHubStats
-pub type WebRtcPacketOutcome = hub_webrtc.WebRtcPacketOutcome
-pub type WebRtcHubAdapter = hub_webrtc.WebRtcHubAdapter
+pub alias WebRtcHubConfig = hub_webrtc.WebRtcHubConfig
+pub alias WebRtcHubStats = hub_webrtc.WebRtcHubStats
+pub alias WebRtcPacketOutcome = hub_webrtc.WebRtcPacketOutcome
+pub alias WebRtcHubAdapter = hub_webrtc.WebRtcHubAdapter
 
 // --- web ---
 pub fun GenerateStudioCspNonce() -> String {

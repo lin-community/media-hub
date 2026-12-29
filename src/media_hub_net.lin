@@ -10,22 +10,22 @@ import media_hub.server
 import media_hub.tls as hub_tls
 
 // --- ingest (network) ---
-pub type UdpRtpMediaReceiver = ingest.UdpRtpMediaReceiver
-pub type Gb28181BridgeStats = ingest.Gb28181BridgeStats
-pub type Gb28181BridgeConfig = ingest.Gb28181BridgeConfig
-pub type Gb28181TcpHubBridge = ingest.Gb28181TcpHubBridge
+pub alias UdpRtpMediaReceiver = ingest.UdpRtpMediaReceiver
+pub alias Gb28181BridgeStats = ingest.Gb28181BridgeStats
+pub alias Gb28181BridgeConfig = ingest.Gb28181BridgeConfig
+pub alias Gb28181TcpHubBridge = ingest.Gb28181TcpHubBridge
 
 // --- iot (network) ---
 pub const MAX_MQTT_CONTROL_LOG: I64 = iot.MAX_MQTT_CONTROL_LOG
-pub type MqttControlCommand = iot.MqttControlCommand
-pub type IotMqttConfig = iot.IotMqttConfig
-pub type IotMqttHub = iot.IotMqttHub
+pub alias MqttControlCommand = iot.MqttControlCommand
+pub alias IotMqttConfig = iot.IotMqttConfig
+pub alias IotMqttHub = iot.IotMqttHub
 
 // --- server ---
-pub type HubServerConfig = server.HubServerConfig
-pub type HubState = server.HubState
-pub type HubServer = server.HubServer
-pub type HubWebRtcUdpGateway = server.HubWebRtcUdpGateway
+pub alias HubServerConfig = server.HubServerConfig
+pub alias HubState = server.HubState
+pub alias HubServer = server.HubServer
+pub alias HubWebRtcUdpGateway = server.HubWebRtcUdpGateway
 
 pub fun SocketAddrToStunAddr(sa: net.SocketAddr) -> webrtc.StunAddr {
 	server.SocketAddrToStunAddr(sa)
@@ -36,6 +36,6 @@ pub fun StunAddrToSocketAddr(sa: webrtc.StunAddr) -> net.SocketAddr {
 }
 
 // --- tls ---
-pub type HubTlsConfig = hub_tls.HubTlsConfig
-pub type HubHttpsServer = hub_tls.HubHttpsServer
-pub type HubRtmpsServer = hub_tls.HubRtmpsServer
+pub alias HubTlsConfig = hub_tls.HubTlsConfig
+pub alias HubHttpsServer = hub_tls.HubHttpsServer
+pub alias HubRtmpsServer = hub_tls.HubRtmpsServer
