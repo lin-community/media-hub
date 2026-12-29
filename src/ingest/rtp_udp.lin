@@ -365,7 +365,7 @@ def UdpRtpMediaReceiver {
 			session: session
 		}
 
-		// RTP receive coroutine
+		// RTP batch receive coroutine (`RecvFromBatch`, 32-packet bursts)
 		let rSock = rtpSock
 		let rStop = stopped
 		let rSess = session
@@ -373,25 +373,50 @@ def UdpRtpMediaReceiver {
 		let rHub = hubState
 		_ = spawn {
 			var sock = rSock
-			let buf = List[U8].WithCapacity(2048)
+			let batchSlots: I64 = 32
+			let rxBufs = List[List[U8]].WithCapacity(batchSlots)
+			var bi: I64 = 0
+			for bi < batchSlots {
+				rxBufs.Push(List[U8].WithCapacity(2048))
+				bi += 1
+			}
+			let rxMeta = List[net.UdpRecvMeta].WithCapacity(batchSlots)
+			let readyFrames = List[struct(U32, List[U8])].WithCapacity(batchSlots)
 			for !rStop.Load() {
-				buf.Clear()
-				match sock.RecvFrom(buf, MAX_UDP_RTP_PACKET_BYTES) {
-					.Ok(meta) => {
-						if meta.n <= 0 {
+				var ci: I64 = 0
+				for ci < batchSlots {
+					rxBufs[ci].Clear()
+					ci += 1
+				}
+				rxMeta.Clear()
+				match sock.RecvFromBatch(rxBufs.AsSlice(), MAX_UDP_RTP_PACKET_BYTES, rxMeta) {
+					.Ok(got) => {
+						if got <= 0 {
 							continue
 						}
 						let now90k = time.NowNanos() / 1_000_000 * 90
-						let maybeFrame = rSess.WithWrite[?struct(U32, List[U8])]((st: ^RtpReceiverSession) => {
-							match (*st).IngestRtpDatagram(buf.AsSlice(), now90k) {
-								.Ok(opt) => opt
-								.Err(_) => .None
+						readyFrames.Clear()
+						_ = rSess.WithWrite((st: ^RtpReceiverSession) => {
+							var j: I64 = 0
+							for j < got && j < rxMeta.Len() {
+								if rxMeta[j].n > 0 {
+									if let .Ok(.Some(frame)) = (*st).IngestRtpDatagram(rxBufs[j].AsSlice(), now90k) {
+										readyFrames.Push(frame)
+									}
+								}
+								j += 1
 							}
+							0
 						})
-						if let .Some(frame) = maybeFrame {
+						if readyFrames.Len() > 0 {
 							if let .Some(hs) = rHub {
 								_ = hs.WithWrite((hst: ^server.HubState) => {
-									_ = hst.registry.PublishNalu(rSid, frame.0, frame.1.AsSlice())
+									var fi: I64 = 0
+									for fi < readyFrames.Len() {
+										let f = readyFrames[fi]
+										_ = hst.registry.PublishNalu(rSid, f.0, f.1.AsSlice())
+										fi += 1
+									}
 									0
 								})
 							}
@@ -438,6 +463,14 @@ def UdpRtpMediaReceiver {
 		}
 
 		.Ok(rx)
+	}
+
+	/// Probes platform and kernel UDP acceleration capabilities (`batchSyscall`, `gso`, `gro`).
+	pub fun Capabilities(self) -> net.UdpCapabilities ! hub_core.HubError {
+		match self.rtpSock.Capabilities() {
+			.Ok(c) => .Ok(c)
+			.Err(e) => .Err(hub_core.NewHubError(.ServerError, "RTP UDP capabilities failed: " + e.ToString()))
+		}
 	}
 
 	pub fun Stats(self) -> RtpSessionStats {

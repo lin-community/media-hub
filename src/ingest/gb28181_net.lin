@@ -1,9 +1,12 @@
-//! Live TCP/TLS/TLCP GB/T 28181 SIP & RFC 4571 RTP/MPEG-PS hub bridge powered by
-//! `gb28181.GbSipTcpServer` and `gb28181.GbRtpTcpReceiver`, feeding directly into `HubState.registry`.
+//! Live TCP/TLS/TLCP & batch-UDP GB/T 28181 SIP and RTP/MPEG-PS hub bridges powered by
+//! `gb28181.GbSipTcpServer`, `gb28181.GbRtpTcpReceiver`, and `gb28181.GbRtpUdpTransport`,
+//! feeding directly into `HubState.registry`.
 
 @file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 
+import core.atomic
 import gb28181
+import std.net
 import std.sync
 import std.time
 import media_hub.core as hub_core
@@ -218,5 +221,125 @@ def Gb28181TcpHubBridge {
 			(*ss).Close()
 			0
 		})
+	}
+}
+
+/// Snapshot of live batch-UDP GB/T 28181 RTP/MPEG-PS receiver activity.
+pub struct Gb28181UdpRtpStats {
+	pub rtpPacketsIngested: I64
+	pub nalusPublished: I64
+}
+
+/// High-throughput concurrent UDP GB/T 28181 RTP/MPEG-PS media receiver powered by
+/// `gb28181.GbRtpUdpTransport` (`Lin 0.22.0-rc.1` `RecvFromBatch` bursts), demuxing MPEG-PS
+/// directly into `HubState.registry`.
+pub struct Gb28181UdpRtpReceiver {
+	pub rtpAddr: String
+	pub rtpPort: U16
+	pub streamId: String
+	transport: gb28181.GbRtpUdpTransport
+	stopped: ^atomic.Bool
+	psBridge: ^sync.RwLock[GbRtpPsIngestBridge]
+}
+
+def Gb28181UdpRtpReceiver {
+	/// Binds a batch-capable `gb28181.GbRtpUdpTransport` at `listenAddr` (supports `:0` ephemeral port)
+	/// and starts the concurrent batch RTP/PS ingest loop feeding `hubState.registry`.
+	pub fun Start(
+		listenAddr: String,
+		streamId: String,
+		expectedSsrc: U32,
+		hubState: ^sync.RwLock[server.HubState],
+	) -> Gb28181UdpRtpReceiver ! hub_core.HubError {
+		try hub_core.ValidateStreamId(streamId)
+		let sa = match net.SocketAddr.Parse(listenAddr) {
+			.Some(a) => a
+			.None => return .Err(hub_core.NewHubError(.InvalidConfig, "invalid GB28181 UDP RTP listen addr"))
+		}
+		let cfg = gb28181.GbRtpUdpBatchConfig{
+			batchSize: 32
+			maxPacketBytes: 2048
+			readTimeoutMs: 80
+			writeTimeoutMs: 80
+		}
+		let transport = match gb28181.GbRtpUdpTransport.Bind(sa, cfg) {
+			.Ok(t) => t
+			.Err(e) => return .Err(hub_core.NewHubError(.ServerError, "gb28181 udp rtp bind failed: " + e.ToString()))
+		}
+		let boundSa = match transport.LocalAddr() {
+			.Ok(a) => a
+			.Err(_) => sa
+		}
+		var bridgeCore = GbRtpPsIngestBridge.New()
+		if expectedSsrc != 0u32 {
+			bridgeCore.WithExpectedSsrc(expectedSsrc)
+		}
+		let psBridge = box sync.RwLock[GbRtpPsIngestBridge].New(bridgeCore)
+		let stopped = box atomic.Bool.New(false)
+
+		let rx = Gb28181UdpRtpReceiver{
+			rtpAddr: boundSa.ToString()
+			rtpPort: boundSa.port
+			streamId: streamId
+			transport: transport
+			stopped: stopped
+			psBridge: psBridge
+		}
+
+		let tSock = transport
+		let tStop = stopped
+		let tBridge = psBridge
+		let tHub = hubState
+		let tSid = streamId
+		_ = spawn {
+			var tp = tSock
+			let rxBatch = List[gb28181.GbRtpUdpRecvPacket].WithCapacity(32)
+			for !tStop.Load() {
+				rxBatch.Clear()
+				match tp.RecvRtpPsFromBatch(rxBatch) {
+					.Ok(got) => {
+						if got <= 0 || rxBatch.Len() == 0 {
+							continue
+						}
+						_ = tHub.WithWrite((hst: ^server.HubState) => {
+							_ = tBridge.WithWrite((pb: ^GbRtpPsIngestBridge) => {
+								var bi: I64 = 0
+								for bi < rxBatch.Len() {
+									_ = (*pb).IngestRtpPsPacket(rxBatch[bi].packet, tSid, var hst.registry)
+									bi += 1
+								}
+								0
+							})
+							0
+						})
+					}
+					.Err(_) => {}
+				}
+			}
+		}
+
+		.Ok(rx)
+	}
+
+	/// Probes platform and kernel UDP acceleration capabilities (`batchSyscall`, `gso`, `gro`).
+	pub fun Capabilities(self) -> net.UdpCapabilities ! hub_core.HubError {
+		match self.transport.Capabilities() {
+			.Ok(c) => .Ok(c)
+			.Err(e) => .Err(hub_core.NewHubError(.ServerError, "gb28181 udp capabilities failed: " + e.ToString()))
+		}
+	}
+
+	/// Returns current batch-UDP GB/T 28181 RTP/PS ingestion telemetry.
+	pub fun Stats(self) -> Gb28181UdpRtpStats {
+		self.psBridge.WithRead((pb: ^GbRtpPsIngestBridge) => Gb28181UdpRtpStats{
+			rtpPacketsIngested: pb.rtpPacketsIngested
+			nalusPublished: pb.nalusPublished
+		})
+	}
+
+	/// Stops the batch-UDP GB/T 28181 RTP/PS receiver cleanly.
+	pub fun Stop(var self) {
+		self.stopped.Store(true)
+		self.transport.Close()
 	}
 }

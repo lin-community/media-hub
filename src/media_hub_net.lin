@@ -16,6 +16,8 @@ pub alias UdpRtpMediaReceiver = ingest.UdpRtpMediaReceiver
 pub alias Gb28181BridgeStats = ingest.Gb28181BridgeStats
 pub alias Gb28181BridgeConfig = ingest.Gb28181BridgeConfig
 pub alias Gb28181TcpHubBridge = ingest.Gb28181TcpHubBridge
+pub alias Gb28181UdpRtpStats = ingest.Gb28181UdpRtpStats
+pub alias Gb28181UdpRtpReceiver = ingest.Gb28181UdpRtpReceiver
 
 // --- iot (network) ---
 pub alias MAX_MQTT_CONTROL_LOG = iot.MAX_MQTT_CONTROL_LOG
