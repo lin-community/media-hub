@@ -8,8 +8,8 @@ import rtsp
 import std.net
 import std.sync
 import std.time
-import iot_media_hub.core as hub_core
-import iot_media_hub.server
+import media_hub.core as hub_core
+import media_hub.server
 
 /// Hard maximum UDP RTP datagram size accepted (16 KiB).
 pub const MAX_UDP_RTP_PACKET_BYTES: I64 = 16384
@@ -93,7 +93,7 @@ def RtpReceiverSession {
 		arrival90k: I64,
 	) -> ?struct(U32, List[U8]) ! hub_core.HubError {
 		if datagram.Len() > MAX_UDP_RTP_PACKET_BYTES {
-			return .Err(hub_core.NewHubError(.LimitExceeded, "iot-media-hub: RTP datagram exceeds 16 KiB"))
+			return .Err(hub_core.NewHubError(.LimitExceeded, "media-hub: RTP datagram exceeds 16 KiB"))
 		}
 		let hdr = match rtsp.ParseRtpPacket(datagram) {
 			.Ok(h) => h
@@ -104,7 +104,7 @@ def RtpReceiverSession {
 			.Err(e) => return .Err(hub_core.NewHubError(.InvalidPacket, e.message))
 		}
 		if self.hasSsrc && hdr.ssrc != self.pinnedSsrc {
-			return .Err(hub_core.NewHubError(.InvalidPacket, "iot-media-hub: unexpected RTP SSRC"))
+			return .Err(hub_core.NewHubError(.InvalidPacket, "media-hub: unexpected RTP SSRC"))
 		}
 		if !self.hasSsrc {
 			self.pinnedSsrc = hdr.ssrc
@@ -180,7 +180,7 @@ def RtpReceiverSession {
 		// Case A: Single NALU packet (1..23)
 		if nalType >= 1u8 && nalType <= 23u8 {
 			if payload.Len() > rtsp.MAX_NALU_BYTES {
-				return .Err(hub_core.NewHubError(.LimitExceeded, "iot-media-hub: RTP NALU exceeds MAX_NALU_BYTES"))
+				return .Err(hub_core.NewHubError(.LimitExceeded, "media-hub: RTP NALU exceeds MAX_NALU_BYTES"))
 			}
 			self.fuActive = false
 			self.fuBuf.Clear()
@@ -193,7 +193,7 @@ def RtpReceiverSession {
 		// Case B: RFC 6184 FU-A fragmented NALU (type 28)
 		if nalType == rtsp.H264_NALU_FU_A {
 			if payload.Len() < 2 {
-				return .Err(hub_core.NewHubError(.InvalidPacket, "iot-media-hub: truncated H.264 FU-A packet"))
+				return .Err(hub_core.NewHubError(.InvalidPacket, "media-hub: truncated H.264 FU-A packet"))
 			}
 			let fuInd = payload[0]
 			let fuHdr = payload[1]
@@ -207,7 +207,7 @@ def RtpReceiverSession {
 				if frag.Len() > rtsp.MAX_NALU_BYTES - 1 {
 					self.fuActive = false
 					self.fuBuf.Clear()
-					return .Err(hub_core.NewHubError(.LimitExceeded, "iot-media-hub: FU-A start exceeds MAX_NALU_BYTES"))
+					return .Err(hub_core.NewHubError(.LimitExceeded, "media-hub: FU-A start exceeds MAX_NALU_BYTES"))
 				}
 				self.fuBuf.AppendSlice(frag)
 				self.fuActive = true
@@ -216,7 +216,7 @@ def RtpReceiverSession {
 				if rtsp.MAX_NALU_BYTES - self.fuBuf.Len() < frag.Len() {
 					self.fuActive = false
 					self.fuBuf.Clear()
-					return .Err(hub_core.NewHubError(.LimitExceeded, "iot-media-hub: FU-A reassembly exceeds MAX_NALU_BYTES"))
+					return .Err(hub_core.NewHubError(.LimitExceeded, "media-hub: FU-A reassembly exceeds MAX_NALU_BYTES"))
 				}
 				self.fuBuf.AppendSlice(frag)
 			} else {

@@ -1,8 +1,8 @@
-//! Structured error types and overflow-safe validation/escaping helpers for `iot-media-hub`.
+//! Structured error types and overflow-safe validation/escaping helpers for `media-hub`.
 
 import std.strings
 
-/// Categorized error kinds for `iot-media-hub`.
+/// Categorized error kinds for `media-hub`.
 pub enum HubErrorKind {
 	InvalidConfig
 	InvalidStreamId
@@ -102,7 +102,7 @@ def HubErrorKind: Eq, ToString {
 	}
 }
 
-/// Structured error returned by `iot-media-hub` operations.
+/// Structured error returned by `media-hub` operations.
 pub struct HubError {
 	pub kind: HubErrorKind
 	pub message: String
@@ -132,7 +132,7 @@ pub fun HasBytes(totalLen: I64, off: I64, need: I64) -> Bool {
 pub fun ValidateStreamId(id: String) -> Unit ! HubError {
 	let b = id.Bytes()
 	if b.Len() < 1 || b.Len() > 64 {
-		return .Err(NewHubError(.InvalidStreamId, "iot-media-hub: stream id must be 1..64 ASCII chars"))
+		return .Err(NewHubError(.InvalidStreamId, "media-hub: stream id must be 1..64 ASCII chars"))
 	}
 	var i: I64 = 0
 	for i < b.Len() {
@@ -140,7 +140,7 @@ pub fun ValidateStreamId(id: String) -> Unit ! HubError {
 		let ok = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') ||
 			c == b'-' || c == b'_'
 		if !ok {
-			return .Err(NewHubError(.InvalidStreamId, "iot-media-hub: illegal character in stream id"))
+			return .Err(NewHubError(.InvalidStreamId, "media-hub: illegal character in stream id"))
 		}
 		i += 1
 	}

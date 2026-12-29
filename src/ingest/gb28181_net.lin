@@ -6,8 +6,8 @@
 import gb28181
 import std.sync
 import std.time
-import iot_media_hub.core as hub_core
-import iot_media_hub.server
+import media_hub.core as hub_core
+import media_hub.server
 
 /// Snapshot of live GB/T 28181 TCP platform & MPEG-PS ingest activity.
 pub struct Gb28181BridgeStats {
@@ -37,7 +37,7 @@ def Gb28181BridgeConfig {
 			serverId: "34020000002000000001"
 			realm: "3402000000"
 			defaultPassword: "gb28181-sm3-password"
-			nonceSecret: "iot-media-hub-gb28181-sm3-secret-2026"
+			nonceSecret: "media-hub-gb28181-sm3-secret-2026"
 			listenHost: listenHost
 			sipPort: 0u16
 			rtpPort: 0u16

@@ -7,8 +7,8 @@ import mqtt
 import smart_mqtt
 import std.strings
 import std.sync
-import iot_media_hub.core
-import iot_media_hub.media
+import media_hub.core
+import media_hub.media
 
 /// Maximum retained control commands recorded from MQTT clients.
 pub const MAX_MQTT_CONTROL_LOG: I64 = 256

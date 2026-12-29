@@ -1,11 +1,11 @@
-//! Standalone single-binary CLI for `iot-media-hub` launching concurrent HTTP (zero-CDN
+//! Standalone single-binary CLI for `media-hub` launching concurrent HTTP (zero-CDN
 //! loom-ui + svg/icons/chart + WHIP/WHEP + HTTP-FLV + playable HLS MPEG-TS + LL-HLS + MJPEG +
-//! Danmaku + IoT Telemetry), RTMP 1.0, RTSP 1.0, and optional UDP RTP/RTCP, WebRTC-Lite UDP
+//! Danmaku + IoT Telemetry), RTMP 1.0, RTSP 1.0, and optional UDP RTP/RTCP, WebRTC UDP
 //! media plane, GB/T 28181 SM3 TCP SIP/RTP bridge, embedded `smart-mqtt` broker, HTTPS, and
 //! RTMPS TLS 1.3 (+ optional mTLS) listeners.
 //!
 //! Usage:
-//!   iot-media-hub [--http-listen 127.0.0.1:18080] [--rtmp-listen 127.0.0.1:11935]
+//!   media-hub [--http-listen 127.0.0.1:18080] [--rtmp-listen 127.0.0.1:11935]
 //!                 [--rtsp-listen 127.0.0.1:18554] [--mqtt-listen 127.0.0.1:1883]
 //!                 [--rtp-udp-listen 127.0.0.1:30000] [--rtcp-udp-listen 127.0.0.1:30001]
 //!                 [--webrtc-udp-listen 127.0.0.1:34780] [--whip-token secret]
@@ -13,14 +13,14 @@
 //!                 [--rtmps-listen 127.0.0.1:11936]
 //!                 [--tls-cert cert.pem --tls-key key.pem [--tls-ca ca.pem] [--tls-require-client-cert]]
 
-import iot_media_hub
+import media_hub
 import std.fs
 import std.os
 import std.time
 
 pub fun Main() -> I64 {
 	let args = os.Args()
-	var cfg = iot_media_hub.HubServerConfig.Default()
+	var cfg = media_hub.HubServerConfig.Default()
 	var mqttListen = ""
 	var rtpUdpListen = ""
 	var rtcpUdpListen = ""
@@ -86,28 +86,28 @@ pub fun Main() -> I64 {
 		}
 	}
 
-	let srv = match iot_media_hub.HubServer.Start(cfg) {
+	let srv = match media_hub.HubServer.Start(cfg) {
 		.Ok(s) => s
 		.Err(e) => {
-			Println("iot-media-hub start error: ${e.message}")
+			Println("media-hub start error: ${e.message}")
 			return 1
 		}
 	}
 
-	var statusLine = "IOT_MEDIA_HUB_READY http=${srv.httpAddr} rtmp=${srv.rtmpAddr} rtsp=${srv.rtspAddr}"
+	var statusLine = "MEDIA_HUB_READY http=${srv.httpAddr} rtmp=${srv.rtmpAddr} rtsp=${srv.rtspAddr}"
 
 	if mqttListen.Len() > 0 {
-		var mHub = match iot_media_hub.IotMqttHub.New(mqttListen) {
+		var mHub = match media_hub.IotMqttHub.New(mqttListen) {
 			.Ok(h) => h
 			.Err(e) => {
-				Println("iot-media-hub mqtt config error: ${e.message}")
+				Println("media-hub mqtt config error: ${e.message}")
 				return 1
 			}
 		}
 		let mPort = match mHub.Start() {
 			.Ok(p) => p
 			.Err(e) => {
-				Println("iot-media-hub mqtt start error: ${e.message}")
+				Println("media-hub mqtt start error: ${e.message}")
 				return 1
 			}
 		}
@@ -120,10 +120,10 @@ pub fun Main() -> I64 {
 		} else {
 			"127.0.0.1:0"
 		}
-		let rtpSrv = match iot_media_hub.UdpRtpMediaReceiver.Start(rtpUdpListen, rtcpAddr, "demo", 0u32, .Some(srv.SharedState())) {
+		let rtpSrv = match media_hub.UdpRtpMediaReceiver.Start(rtpUdpListen, rtcpAddr, "demo", 0u32, .Some(srv.SharedState())) {
 			.Ok(r) => r
 			.Err(e) => {
-				Println("iot-media-hub rtp-udp start error: ${e.message}")
+				Println("media-hub rtp-udp start error: ${e.message}")
 				return 1
 			}
 		}
@@ -131,10 +131,10 @@ pub fun Main() -> I64 {
 	}
 
 	if webrtcUdpListen.Len() > 0 {
-		let rtcGw = match iot_media_hub.HubWebRtcUdpGateway.Start(webrtcUdpListen, srv.SharedState()) {
+		let rtcGw = match media_hub.HubWebRtcUdpGateway.Start(webrtcUdpListen, srv.SharedState()) {
 			.Ok(g) => g
 			.Err(e) => {
-				Println("iot-media-hub webrtc-udp start error: ${e.message}")
+				Println("media-hub webrtc-udp start error: ${e.message}")
 				return 1
 			}
 		}
@@ -142,11 +142,11 @@ pub fun Main() -> I64 {
 	}
 
 	if gb28181Host.Len() > 0 {
-		let gbCfg = iot_media_hub.Gb28181BridgeConfig.DefaultSm3(gb28181Host, "gb_live")
-		let gbBridge = match iot_media_hub.Gb28181TcpHubBridge.Start(gbCfg, srv.SharedState()) {
+		let gbCfg = media_hub.Gb28181BridgeConfig.DefaultSm3(gb28181Host, "gb_live")
+		let gbBridge = match media_hub.Gb28181TcpHubBridge.Start(gbCfg, srv.SharedState()) {
 			.Ok(b) => b
 			.Err(e) => {
-				Println("iot-media-hub gb28181 start error: ${e.message}")
+				Println("media-hub gb28181 start error: ${e.message}")
 				return 1
 			}
 		}
@@ -155,20 +155,20 @@ pub fun Main() -> I64 {
 
 	if httpsListen.Len() > 0 || rtmpsListen.Len() > 0 {
 		if tlsCertPath.Len() == 0 || tlsKeyPath.Len() == 0 {
-			Println("iot-media-hub tls config error: --tls-cert and --tls-key are required for HTTPS/RTMPS")
+			Println("media-hub tls config error: --tls-cert and --tls-key are required for HTTPS/RTMPS")
 			return 1
 		}
 		let certPem = match fs.ReadText(tlsCertPath) {
 			.Ok(s) => s
 			.Err(e) => {
-				Println("iot-media-hub read --tls-cert error: ${e.ToString()}")
+				Println("media-hub read --tls-cert error: ${e.ToString()}")
 				return 1
 			}
 		}
 		let keyPem = match fs.ReadText(tlsKeyPath) {
 			.Ok(s) => s
 			.Err(e) => {
-				Println("iot-media-hub read --tls-key error: ${e.ToString()}")
+				Println("media-hub read --tls-key error: ${e.ToString()}")
 				return 1
 			}
 		}
@@ -177,32 +177,32 @@ pub fun Main() -> I64 {
 			caPem = match fs.ReadText(tlsCaPath) {
 				.Ok(s) => s
 				.Err(e) => {
-					Println("iot-media-hub read --tls-ca error: ${e.ToString()}")
+					Println("media-hub read --tls-ca error: ${e.ToString()}")
 					return 1
 				}
 			}
 		}
-		let tlsCfg = iot_media_hub.HubTlsConfig{
+		let tlsCfg = media_hub.HubTlsConfig{
 			certPem: certPem
 			keyPem: keyPem
 			requireClientAuth: tlsRequireClientCert
 			clientRootCaPem: caPem
 		}
 		if httpsListen.Len() > 0 {
-			let httpsSrv = match iot_media_hub.HubHttpsServer.Start(httpsListen, tlsCfg, srv.SharedState()) {
+			let httpsSrv = match media_hub.HubHttpsServer.Start(httpsListen, tlsCfg, srv.SharedState()) {
 				.Ok(h) => h
 				.Err(e) => {
-					Println("iot-media-hub https start error: ${e.message}")
+					Println("media-hub https start error: ${e.message}")
 					return 1
 				}
 			}
 			statusLine = "${statusLine} https=${httpsSrv.listenAddr}"
 		}
 		if rtmpsListen.Len() > 0 {
-			let rtmpsSrv = match iot_media_hub.HubRtmpsServer.Start(rtmpsListen, tlsCfg, srv.SharedState()) {
+			let rtmpsSrv = match media_hub.HubRtmpsServer.Start(rtmpsListen, tlsCfg, srv.SharedState()) {
 				.Ok(r) => r
 				.Err(e) => {
-					Println("iot-media-hub rtmps start error: ${e.message}")
+					Println("media-hub rtmps start error: ${e.message}")
 					return 1
 				}
 			}

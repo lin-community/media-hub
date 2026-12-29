@@ -13,10 +13,10 @@ import std.strings
 import std.sync
 import std.time
 import tls
-import iot_media_hub.core as hub_core
-import iot_media_hub.media
-import iot_media_hub.server
-import iot_media_hub.web
+import media_hub.core as hub_core
+import media_hub.media
+import media_hub.server
+import media_hub.web
 
 /// Validated TLS 1.3 (+ optional mTLS) credential configuration for `HubHttpsServer` and `HubRtmpsServer`.
 pub struct HubTlsConfig {
@@ -31,22 +31,22 @@ def HubTlsConfig {
 	/// Parses and strictly validates PEM cert/key + optional mTLS client CA bundle (fail-closed).
 	pub fun BuildTlsServerConfig(self) -> tls.TlsServerConfig ! hub_core.HubError {
 		if self.certPem.Len() == 0 || self.keyPem.Len() == 0 {
-			return .Err(hub_core.NewHubError(.InvalidConfig, "iot-media-hub: TLS certPem and keyPem must both be configured"))
+			return .Err(hub_core.NewHubError(.InvalidConfig, "media-hub: TLS certPem and keyPem must both be configured"))
 		}
 		var srvCfg = match tls.TlsServerConfig.FromEd25519Pem(self.certPem, self.keyPem) {
 			.Ok(c) => c
-			.Err(e) => return .Err(hub_core.NewHubError(.InvalidConfig, "iot-media-hub: invalid TLS PEM: " + e))
+			.Err(e) => return .Err(hub_core.NewHubError(.InvalidConfig, "media-hub: invalid TLS PEM: " + e))
 		}
 		if self.requireClientAuth {
 			if self.clientRootCaPem.Len() == 0 {
-				return .Err(hub_core.NewHubError(.InvalidConfig, "iot-media-hub: requireClientAuth requires clientRootCaPem"))
+				return .Err(hub_core.NewHubError(.InvalidConfig, "media-hub: requireClientAuth requires clientRootCaPem"))
 			}
 			let cas = match tls.ParseX509PemBundle(self.clientRootCaPem) {
 				.Ok(cs) => cs
-				.Err(e) => return .Err(hub_core.NewHubError(.InvalidConfig, "iot-media-hub: invalid clientRootCaPem: " + e))
+				.Err(e) => return .Err(hub_core.NewHubError(.InvalidConfig, "media-hub: invalid clientRootCaPem: " + e))
 			}
 			if cas.Len() == 0 {
-				return .Err(hub_core.NewHubError(.InvalidConfig, "iot-media-hub: clientRootCaPem contains no certificates"))
+				return .Err(hub_core.NewHubError(.InvalidConfig, "media-hub: clientRootCaPem contains no certificates"))
 			}
 			srvCfg.requireClientAuth = true
 			srvCfg.clientRootCaPem = self.clientRootCaPem

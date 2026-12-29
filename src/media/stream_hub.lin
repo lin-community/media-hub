@@ -4,7 +4,7 @@
 import rtsp
 import std.crypto
 import std.strings
-import iot_media_hub.core
+import media_hub.core
 
 /// Hard maximum concurrent live streams hosted in `StreamRegistry`.
 pub const MAX_STREAMS: I64 = 256
@@ -53,7 +53,7 @@ def PublishTokenAuth {
 	pub fun SignToken(self, streamId: String, expirySec: I64, nonce: String) -> String ! core.HubError {
 		try core.ValidateStreamId(streamId)
 		if nonce.Bytes().Len() < 4 || nonce.Bytes().Len() > 64 {
-			return .Err(core.NewHubError(.AuthFailed, "iot-media-hub: token nonce must be 4..64 bytes"))
+			return .Err(core.NewHubError(.AuthFailed, "media-hub: token nonce must be 4..64 bytes"))
 		}
 		let msg = "${streamId}|${expirySec}|${nonce}"
 		let mac = crypto.HmacSha256(self.secret.AsSlice(), msg.Bytes())
@@ -72,15 +72,15 @@ def PublishTokenAuth {
 	) -> Unit ! core.HubError {
 		try core.ValidateStreamId(streamId)
 		if nowSec > expirySec {
-			return .Err(core.NewHubError(.AuthFailed, "iot-media-hub: publish token expired"))
+			return .Err(core.NewHubError(.AuthFailed, "media-hub: publish token expired"))
 		}
 		if nonce.Bytes().Len() < 4 || nonce.Bytes().Len() > 64 {
-			return .Err(core.NewHubError(.AuthFailed, "iot-media-hub: invalid publish token nonce"))
+			return .Err(core.NewHubError(.AuthFailed, "media-hub: invalid publish token nonce"))
 		}
 		var i: I64 = 0
 		for i < self.usedNonces.Len() {
 			if self.usedNonces[i] == nonce {
-				return .Err(core.NewHubError(.ReplayDetected, "iot-media-hub: publish token nonce replayed"))
+				return .Err(core.NewHubError(.ReplayDetected, "media-hub: publish token nonce replayed"))
 			}
 			i += 1
 		}
@@ -92,10 +92,10 @@ def PublishTokenAuth {
 		if gotBytes.Len() != expBytes.Len() {
 			let dummy: Array[U8, 64] = Array.Zero()
 			_ = crypto.ConstantTimeEq(expBytes, dummy.AsSlice())
-			return .Err(core.NewHubError(.AuthFailed, "iot-media-hub: publish token signature invalid"))
+			return .Err(core.NewHubError(.AuthFailed, "media-hub: publish token signature invalid"))
 		}
 		if !crypto.ConstantTimeEq(expBytes, gotBytes) {
-			return .Err(core.NewHubError(.AuthFailed, "iot-media-hub: publish token signature mismatch"))
+			return .Err(core.NewHubError(.AuthFailed, "media-hub: publish token signature mismatch"))
 		}
 		if self.usedNonces.Len() >= MAX_USED_TOKEN_NONCES {
 			let trimmed = List[String].WithCapacity(MAX_USED_TOKEN_NONCES)
@@ -241,7 +241,7 @@ def LiveStream {
 	/// Registers a new viewer and seeds its queue with the cached GOP (instant first-frame playback!).
 	pub fun Subscribe(var self, subId: String) -> Unit ! core.HubError {
 		if self.subscribers.Len() >= MAX_SUBSCRIBERS_PER_STREAM {
-			return .Err(core.NewHubError(.LimitExceeded, "iot-media-hub: max subscribers per stream reached"))
+			return .Err(core.NewHubError(.LimitExceeded, "media-hub: max subscribers per stream reached"))
 		}
 		var sub = StreamSubscriber.New(subId)
 		// Seed subscriber with cached GOP frames for instant first-frame playback.
@@ -261,10 +261,10 @@ def LiveStream {
 	/// Updates the latest JPEG preview frame served on `/live/<id>.mjpg`.
 	pub fun UpdateJpegPreview(var self, jpeg: Slice[U8]) -> Unit ! core.HubError {
 		if jpeg.Len() < 4 || jpeg.Len() > rtsp.MAX_NALU_BYTES {
-			return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: invalid JPEG preview size"))
+			return .Err(core.NewHubError(.InvalidPacket, "media-hub: invalid JPEG preview size"))
 		}
 		if jpeg[0] != 0xFFu8 || jpeg[1] != 0xD8u8 {
-			return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: JPEG preview missing SOI marker"))
+			return .Err(core.NewHubError(.InvalidPacket, "media-hub: JPEG preview missing SOI marker"))
 		}
 		self.latestJpeg.Clear()
 		self.latestJpeg.AppendSlice(jpeg)
@@ -275,7 +275,7 @@ def LiveStream {
 	/// updates `rtsp.GopCache`, rolls LL-HLS partial segments, and fans out to bounded subscriber queues.
 	pub fun PublishH264Nalu(var self, ptsMs: U32, nalu: Slice[U8]) -> Unit ! core.HubError {
 		if nalu.Len() < 1 || nalu.Len() > rtsp.MAX_NALU_BYTES {
-			return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: invalid H.264 NALU length"))
+			return .Err(core.NewHubError(.InvalidPacket, "media-hub: invalid H.264 NALU length"))
 		}
 		let nalType = nalu[0] & 0x1Fu8
 		let isParam = nalType == rtsp.H264_NALU_SPS || nalType == rtsp.H264_NALU_PPS
@@ -726,7 +726,7 @@ def StreamRegistry {
 			return .Ok(idx)
 		}
 		if self.streams.Len() >= MAX_STREAMS {
-			return .Err(core.NewHubError(.LimitExceeded, "iot-media-hub: MAX_STREAMS (256) reached"))
+			return .Err(core.NewHubError(.LimitExceeded, "media-hub: MAX_STREAMS (256) reached"))
 		}
 		let st = try LiveStream.New(id)
 		self.streams.Push(st)
@@ -746,11 +746,11 @@ def StreamRegistry {
 	pub fun CaptureKeyFrameSnapshot(self, id: String) -> List[U8] ! core.HubError {
 		let idx = self.FindIndex(id)
 		if idx < 0 {
-			return .Err(core.NewHubError(.StreamNotFound, "iot-media-hub: stream not found for snapshot"))
+			return .Err(core.NewHubError(.StreamNotFound, "media-hub: stream not found for snapshot"))
 		}
 		let frames = self.streams[idx].gop.Frames()
 		if frames.Len() == 0 {
-			return .Err(core.NewHubError(.StreamNotFound, "iot-media-hub: no cached keyframe available"))
+			return .Err(core.NewHubError(.StreamNotFound, "media-hub: no cached keyframe available"))
 		}
 		let out = List[U8].WithCapacity(frames[0].data.Len())
 		out.AppendSlice(frames[0].data.AsSlice())

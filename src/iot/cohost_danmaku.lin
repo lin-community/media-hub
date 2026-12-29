@@ -4,7 +4,7 @@
 import lin_link
 import loom_ui
 import std.strings
-import iot_media_hub.core
+import media_hub.core
 
 /// Co-hosting stream IDs over `lin-link` `MuxSession`.
 pub const COHOST_STREAM_MEDIA: U16 = 1u16
@@ -105,7 +105,7 @@ def CoHostFecLink {
 	/// packets (`10 + 4 = 14` wire packets) capable of surviving up to 4 packet drops (~28.5% / >=15% loss).
 	pub fun SealBatch(var self, streamId: U16, frames: Slice[Slice[U8]]) -> List[List[U8]] ! core.HubError {
 		if frames.Len() != 10 {
-			return .Err(core.NewHubError(.InvalidConfig, "iot-media-hub: RS(10,4) co-host batch requires 10 frames"))
+			return .Err(core.NewHubError(.InvalidConfig, "media-hub: RS(10,4) co-host batch requires 10 frames"))
 		}
 		self.viewScratch.Clear()
 		var i: I64 = 0
@@ -234,10 +234,10 @@ def DanmakuHub {
 		let ub = user.Bytes()
 		let tb = text.Bytes()
 		if ub.Len() < 1 || ub.Len() > 64 {
-			return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: danmaku user must be 1..64 bytes"))
+			return .Err(core.NewHubError(.InvalidPacket, "media-hub: danmaku user must be 1..64 bytes"))
 		}
 		if tb.Len() < 1 || tb.Len() > MAX_DANMAKU_TEXT_BYTES {
-			return .Err(core.NewHubError(.LimitExceeded, "iot-media-hub: danmaku text must be 1..256 bytes"))
+			return .Err(core.NewHubError(.LimitExceeded, "media-hub: danmaku text must be 1..256 bytes"))
 		}
 
 		// Locate or allocate bounded per-user token bucket
@@ -281,7 +281,7 @@ def DanmakuHub {
 		if b.tokens < 1 {
 			self.buckets[bIdx] = b
 			self.rejectedFloodCount += 1
-			return .Err(core.NewHubError(.RateLimited, "iot-media-hub: danmaku rate limit exceeded (429)"))
+			return .Err(core.NewHubError(.RateLimited, "media-hub: danmaku rate limit exceeded (429)"))
 		}
 		b.tokens -= 1
 		self.buckets[bIdx] = b

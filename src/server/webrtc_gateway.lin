@@ -1,4 +1,4 @@
-//! Live UDP loopback/production WebRTC-Lite media plane gateway (`STUN/ICE-Lite + DTLS + SRTP/SRTCP + SFU`)
+//! Live UDP loopback/production WebRTC media plane gateway (`STUN/ICE-Lite + DTLS + SRTP/SRTCP + SFU`)
 //! bound on `std.net.UdpSocket`, wired directly into `HubState.webrtc` and `HubState.registry`.
 
 @file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
@@ -7,23 +7,23 @@ import core.atomic
 import std.net
 import std.sync
 import std.time
-import webrtc_lite
-import iot_media_hub.core as hub_core
-import iot_media_hub.webrtc as hub_webrtc
+import webrtc
+import media_hub.core as hub_core
+import media_hub.webrtc as hub_webrtc
 
 /// Hard bound for inbound WebRTC UDP datagrams (STUN/DTLS/SRTP/SRTCP).
 pub const MAX_WEBRTC_UDP_BYTES: I64 = 4096
 
-/// Converts `std.net.SocketAddr` into `webrtc_lite.StunAddr`.
-pub fun SocketAddrToStunAddr(sa: net.SocketAddr) -> webrtc_lite.StunAddr {
+/// Converts `std.net.SocketAddr` into `webrtc.StunAddr`.
+pub fun SocketAddrToStunAddr(sa: net.SocketAddr) -> webrtc.StunAddr {
 	match sa.ip {
 		.V4(octets) => .V4(octets, sa.port)
 		.V6(octets) => .V6(octets, sa.port)
 	}
 }
 
-/// Converts `webrtc_lite.StunAddr` back into `std.net.SocketAddr`.
-pub fun StunAddrToSocketAddr(sa: webrtc_lite.StunAddr) -> net.SocketAddr {
+/// Converts `webrtc.StunAddr` back into `std.net.SocketAddr`.
+pub fun StunAddrToSocketAddr(sa: webrtc.StunAddr) -> net.SocketAddr {
 	match sa {
 		.V4(octets, port) => net.SocketAddr.New(.V4(octets), port)
 		.V6(octets, port) => net.SocketAddr.New(.V6(octets), port)
@@ -34,7 +34,7 @@ pub fun StunAddrToSocketAddr(sa: webrtc_lite.StunAddr) -> net.SocketAddr {
 /// to WHEP subscribers and bridging WHIP H.264 media simultaneously into `HubState.registry`.
 pub struct HubWebRtcUdpGateway {
 	pub listenAddr: String
-	pub stunAddr: webrtc_lite.StunAddr
+	pub stunAddr: webrtc.StunAddr
 	sock: net.UdpSocket
 	stopped: ^atomic.Bool
 	state: ^sync.RwLock[HubState]

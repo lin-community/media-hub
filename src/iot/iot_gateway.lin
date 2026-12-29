@@ -9,8 +9,8 @@ import modbus
 import rtsp
 import std.strings
 import tsdb_ring
-import iot_media_hub.core
-import iot_media_hub.media
+import media_hub.core
+import media_hub.media
 
 /// Hard bounds for `IotGateway` camera registry and alarm history.
 pub const MAX_REGISTERED_CAMERAS: I64 = 128
@@ -72,14 +72,14 @@ pub struct MqttLiteTelemetry {
 pub fun ParseMqttLitePublish(buf: Slice[U8]) -> MqttLiteTelemetry ! core.HubError {
 	let n = buf.Len()
 	if n > MAX_MQTT_TELEMETRY_BYTES {
-		return .Err(core.NewHubError(.LimitExceeded, "iot-media-hub: MQTT-lite telemetry exceeds 4 KiB"))
+		return .Err(core.NewHubError(.LimitExceeded, "media-hub: MQTT-lite telemetry exceeds 4 KiB"))
 	}
 	if !core.HasBytes(n, 0, 4) {
-		return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: truncated MQTT-lite packet"))
+		return .Err(core.NewHubError(.InvalidPacket, "media-hub: truncated MQTT-lite packet"))
 	}
 	let pktType = (buf[0] >> 4u8) & 0x0Fu8
 	if pktType != 3u8 {
-		return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: expected MQTT PUBLISH (type 3)"))
+		return .Err(core.NewHubError(.InvalidPacket, "media-hub: expected MQTT PUBLISH (type 3)"))
 	}
 	// Decode 1-or-2 byte MQTT variable remaining length
 	var off: I64 = 1
@@ -88,7 +88,7 @@ pub fun ParseMqttLitePublish(buf: Slice[U8]) -> MqttLiteTelemetry ! core.HubErro
 	var steps: I64 = 0
 	for steps < 2 {
 		if !core.HasBytes(n, off, 1) {
-			return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: truncated MQTT remaining length"))
+			return .Err(core.NewHubError(.InvalidPacket, "media-hub: truncated MQTT remaining length"))
 		}
 		let eb = buf[off]
 		off += 1
@@ -100,16 +100,16 @@ pub fun ParseMqttLitePublish(buf: Slice[U8]) -> MqttLiteTelemetry ! core.HubErro
 		steps += 1
 	}
 	if !core.HasBytes(n, off, remLen) || remLen < 2 {
-		return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: MQTT remaining length out of bounds"))
+		return .Err(core.NewHubError(.InvalidPacket, "media-hub: MQTT remaining length out of bounds"))
 	}
 	let topicLen = (((buf[off] as U16) << 8u16) | (buf[off + 1] as U16)) as I64
 	off += 2
 	if topicLen < 1 || topicLen > 128 || remLen - 2 < topicLen {
-		return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: invalid MQTT topic length"))
+		return .Err(core.NewHubError(.InvalidPacket, "media-hub: invalid MQTT topic length"))
 	}
 	let topic = String.FromBytes(buf[off..off + topicLen])
 	if rtsp.HasCrlf(topic) {
-		return .Err(core.NewHubError(.HeaderInjection, "iot-media-hub: CRLF in MQTT topic"))
+		return .Err(core.NewHubError(.HeaderInjection, "media-hub: CRLF in MQTT topic"))
 	}
 	let payStart = off + topicLen
 	let payLen = remLen - 2 - topicLen
@@ -157,7 +157,7 @@ def IotGateway {
 	pub fun RegisterOnvifProbeMatch(var self, xml: String, linkedStreamId: String) -> RegisteredCamera ! core.HubError {
 		try core.ValidateStreamId(linkedStreamId)
 		if self.cameras.Len() >= MAX_REGISTERED_CAMERAS {
-			return .Err(core.NewHubError(.LimitExceeded, "iot-media-hub: max registered cameras reached"))
+			return .Err(core.NewHubError(.LimitExceeded, "media-hub: max registered cameras reached"))
 		}
 		let dev = match rtsp.ParseOnvifProbeMatch(xml) {
 			.Ok(d) => d
@@ -186,7 +186,7 @@ def IotGateway {
 	) -> RegisteredCamera ! core.HubError {
 		try core.ValidateStreamId(linkedStreamId)
 		if self.cameras.Len() >= MAX_REGISTERED_CAMERAS {
-			return .Err(core.NewHubError(.LimitExceeded, "iot-media-hub: max registered cameras reached"))
+			return .Err(core.NewHubError(.LimitExceeded, "media-hub: max registered cameras reached"))
 		}
 		let req = match rtsp.ParseSipRequest(sipWire) {
 			.Ok(r) => r

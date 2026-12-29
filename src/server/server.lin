@@ -9,12 +9,12 @@ import std.net
 import std.strings
 import std.sync
 import std.time
-import iot_media_hub.core as hub_core
-import iot_media_hub.iot as hub_iot
-import iot_media_hub.media
-import iot_media_hub.web
-import iot_media_hub.webrtc as hub_webrtc
-import webrtc_lite
+import media_hub.core as hub_core
+import media_hub.iot as hub_iot
+import media_hub.media
+import media_hub.web
+import media_hub.webrtc as hub_webrtc
+import webrtc
 
 /// Hard bounds on inbound HTTP/RTMP/RTSP frames per connection.
 internal const MAX_HTTP_REQ_BYTES: I64 = 65536
@@ -44,7 +44,7 @@ def HubServerConfig {
 			rtspListenAddr: "127.0.0.1:18554"
 			rtspUser: "admin"
 			rtspPass: "hubpass"
-			rtspSecret: "iot-media-hub-rtsp-secret-key!"
+			rtspSecret: "media-hub-rtsp-secret-key!"
 			alarmThreshold: 50.0
 			danmakuBurst: 3
 			danmakuRefillMs: 10000
@@ -116,7 +116,7 @@ def HubServer {
 			danmaku: hub_iot.DanmakuHub.New(cfg.danmakuBurst, cfg.danmakuRefillMs)
 			iot: iot
 			webrtc: hub_webrtc.WebRtcHubAdapter.New(hub_webrtc.WebRtcHubConfig.Default(cfg.whipBearerToken, cfg.webrtcIcePort))
-			rtspAuth: rtsp.DigestAuthenticator.New("iot-media-hub", cfg.rtspSecret.Bytes())
+			rtspAuth: rtsp.DigestAuthenticator.New("media-hub", cfg.rtspSecret.Bytes())
 			rtspUser: cfg.rtspUser
 			rtspPass: cfg.rtspPass
 			nextTsMs: 2000
@@ -440,7 +440,7 @@ fun HandleHttpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
 		return
 	}
 
-	// WebRTC-Lite WHIP (ingest) & WHEP (playback) HTTP signaling endpoints
+	// WebRTC WHIP (ingest) & WHEP (playback) HTTP signaling endpoints
 	if path == "/whip" || path.StartsWith("/whip/") || path == "/whep" || path.StartsWith("/whep/") {
 		var authHdr = ""
 		var ctHdr = ""
@@ -458,7 +458,7 @@ fun HandleHttpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
 			}
 			hi += 1
 		}
-		let wReq = webrtc_lite.WhipHttpRequest{
+		let wReq = webrtc.WhipHttpRequest{
 			method: method
 			path: path
 			authorization: authHdr

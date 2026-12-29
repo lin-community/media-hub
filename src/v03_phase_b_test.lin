@@ -1,6 +1,6 @@
-//! Phase B-1/B-2 v0.3 Loopback E2E tests for `iot-media-hub`:
+//! Phase B-1/B-2 v0.3 Loopback E2E tests for `media-hub`:
 //! 1. `gb28181 ^0.1.0` (SIP Register/Digest-SM3/Keepalive/Catalog/INVITE/ACK + RFC 4571 MPEG-PS/RTP over live TCP -> StreamRegistry -> HTTP-FLV/HLS)
-//! 2. `webrtc-lite ^0.1.0` (WHIP ingest + WHEP playback HTTP signaling + real UDP ICE/DTLS/SRTP/SFU fanout + live Hub FLV fanout)
+//! 2. `webrtc ^0.1.0` (WHIP ingest + WHEP playback HTTP signaling + real UDP ICE/DTLS/SRTP/SFU fanout + live Hub FLV fanout)
 //! 3. Zero-CDN Studio Admin Console (`svg ^0.1.0`, `icons ^0.1.0`, `chart ^0.2.1`, strict CSPRNG CSP nonce, XSS/SSRF defense)
 
 @file:When(BuildTarget.IS_TEST)
@@ -10,7 +10,7 @@ import std.net
 import std.strings
 import std.testing
 import std.time
-import webrtc_lite
+import webrtc
 
 fun MakeV03Seed32(tag: U8) -> Array[U8, 32] {
 	var out: Array[U8, 32] = Array.Zero()
@@ -524,8 +524,8 @@ fun TestV03WebRtcWhipWhepSignalingAndLoopbackUdpFanout(t: ^testing.Test) {
 	t.Assert(badSidResp.statusLine.Contains("400"))
 
 	// 3. WHIP publisher HTTP signaling (`POST /whip/cam_rtc` + Trickle ICE `PATCH`)
-	let pubId = webrtc_lite.DtlsIdentity.FromSeed(MakeV03Seed32(11u8), "whip-pub")
-	let subId = webrtc_lite.DtlsIdentity.FromSeed(MakeV03Seed32(12u8), "whep-sub")
+	let pubId = webrtc.DtlsIdentity.FromSeed(MakeV03Seed32(11u8), "whip-pub")
+	let subId = webrtc.DtlsIdentity.FromSeed(MakeV03Seed32(12u8), "whep-sub")
 	let pubOffer = MakeV03OfferSdp(
 		"pubufrg1",
 		"pubpwd123456789012345678",
@@ -546,7 +546,7 @@ fun TestV03WebRtcWhipWhepSignalingAndLoopbackUdpFanout(t: ^testing.Test) {
 	t.Assert(whipLoc.StartsWith("/whip/pub-"))
 	t.Assert(whipEtag.Len() > 0)
 
-	let pubAnsSdp = match webrtc_lite.ParseSdp(String.FromBytes(whipResp.body.AsSlice())) {
+	let pubAnsSdp = match webrtc.ParseSdp(String.FromBytes(whipResp.body.AsSlice())) {
 		.Ok(a) => a
 		.Err(e) => {
 			t.Fail("ParseSdp WHIP answer failed: " + e.ToString())
@@ -592,7 +592,7 @@ fun TestV03WebRtcWhipWhepSignalingAndLoopbackUdpFanout(t: ^testing.Test) {
 	}
 
 	let pubTxId: Array[U8, 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
-	let pubStun = match webrtc_lite.BuildIceBindingRequest(
+	let pubStun = match webrtc.BuildIceBindingRequest(
 		pubTxId,
 		pubAnsSdp.EffectiveIceUfrag(0),
 		"pubufrg1",
@@ -616,7 +616,7 @@ fun TestV03WebRtcWhipWhepSignalingAndLoopbackUdpFanout(t: ^testing.Test) {
 			return
 		}
 	}
-	let mappedPub = match webrtc_lite.VerifyIceBindingResponse(stunRx1.AsSlice()[0..sm1.n], pubTxId, pubAnsSdp.EffectiveIcePwd(0)) {
+	let mappedPub = match webrtc.VerifyIceBindingResponse(stunRx1.AsSlice()[0..sm1.n], pubTxId, pubAnsSdp.EffectiveIcePwd(0)) {
 		.Ok(a) => a
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -626,12 +626,12 @@ fun TestV03WebRtcWhipWhepSignalingAndLoopbackUdpFanout(t: ^testing.Test) {
 	t.Assert(mappedPub.Eq(SocketAddrToStunAddr(pubLocalAddr)))
 
 	let pubSessId = whipLoc.Slice(6, whipLoc.Len())
-	var pubDtls = match webrtc_lite.DtlsTransport.New(
+	var pubDtls = match webrtc.DtlsTransport.New(
 		.Client,
 		pubId,
 		MakeV03Seed32(21u8),
 		.Some(srvFp),
-		[webrtc_lite.SRTP_PROFILE_AEAD_AES_128_GCM],
+		[webrtc.SRTP_PROFILE_AEAD_AES_128_GCM],
 		MakeV03Seed32(22u8),
 		pubSessId.Bytes(),
 	) {
@@ -693,7 +693,7 @@ fun TestV03WebRtcWhipWhepSignalingAndLoopbackUdpFanout(t: ^testing.Test) {
 	t.Assert(whepResp.statusLine.Contains("201 Created"), "WHEP POST should return 201 Created")
 	let whepLoc = V03ExtractHeader(whepResp.headers, "location")
 	t.Assert(whepLoc.StartsWith("/whep/sub-"))
-	let subAnsSdp = match webrtc_lite.ParseSdp(String.FromBytes(whepResp.body.AsSlice())) {
+	let subAnsSdp = match webrtc.ParseSdp(String.FromBytes(whepResp.body.AsSlice())) {
 		.Ok(a) => a
 		.Err(e) => {
 			t.Fail("ParseSdp WHEP answer failed: " + e.ToString())
@@ -714,7 +714,7 @@ fun TestV03WebRtcWhipWhepSignalingAndLoopbackUdpFanout(t: ^testing.Test) {
 	let subTxId: Array[U8, 12] = [
 		21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
 	]
-	let subStun = match webrtc_lite.BuildIceBindingRequest(
+	let subStun = match webrtc.BuildIceBindingRequest(
 		subTxId,
 		subAnsSdp.EffectiveIceUfrag(0),
 		"subufrg2",
@@ -738,16 +738,16 @@ fun TestV03WebRtcWhipWhepSignalingAndLoopbackUdpFanout(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Assert(webrtc_lite.VerifyIceBindingResponse(stunRx2.AsSlice()[0..sm2.n], subTxId, subAnsSdp.EffectiveIcePwd(0))
+	t.Assert(webrtc.VerifyIceBindingResponse(stunRx2.AsSlice()[0..sm2.n], subTxId, subAnsSdp.EffectiveIcePwd(0))
 		.IsOk())
 
 	let subSessId = whepLoc.Slice(6, whepLoc.Len())
-	var subDtls = match webrtc_lite.DtlsTransport.New(
+	var subDtls = match webrtc.DtlsTransport.New(
 		.Client,
 		subId,
 		MakeV03Seed32(31u8),
 		.Some(srvFp),
-		[webrtc_lite.SRTP_PROFILE_AEAD_AES_128_GCM],
+		[webrtc.SRTP_PROFILE_AEAD_AES_128_GCM],
 		MakeV03Seed32(32u8),
 		subSessId.Bytes(),
 	) {
@@ -810,7 +810,7 @@ fun TestV03WebRtcWhipWhepSignalingAndLoopbackUdpFanout(t: ^testing.Test) {
 			return
 		}
 	}
-	var pubSrtp = match webrtc_lite.SrtpContext.New(.AeadAes128Gcm, pubExp.clientMasterKey.AsSlice(), pubExp.clientMasterSalt.AsSlice()) {
+	var pubSrtp = match webrtc.SrtpContext.New(.AeadAes128Gcm, pubExp.clientMasterKey.AsSlice(), pubExp.clientMasterSalt.AsSlice()) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -826,7 +826,7 @@ fun TestV03WebRtcWhipWhepSignalingAndLoopbackUdpFanout(t: ^testing.Test) {
 		}
 	}
 	// WHEP client decrypts packets encrypted by server's send key (`serverMasterKey`/`serverMasterSalt`)
-	var subSrtpRecv = match webrtc_lite.SrtpContext.New(.AeadAes128Gcm, subExp.serverMasterKey.AsSlice(), subExp.serverMasterSalt.AsSlice()) {
+	var subSrtpRecv = match webrtc.SrtpContext.New(.AeadAes128Gcm, subExp.serverMasterKey.AsSlice(), subExp.serverMasterSalt.AsSlice()) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -841,7 +841,7 @@ fun TestV03WebRtcWhipWhepSignalingAndLoopbackUdpFanout(t: ^testing.Test) {
 	]
 	var ni: I64 = 0
 	for ni < nalus.Len() {
-		let rtp = webrtc_lite.EncodeRtpPacket(webrtc_lite.RtpPacket{
+		let rtp = webrtc.EncodeRtpPacket(webrtc.RtpPacket{
 			marker: ni == nalus.Len() - 1
 			payloadType: 96u8
 			seq: (ni + 1) as U16
@@ -874,7 +874,7 @@ fun TestV03WebRtcWhipWhepSignalingAndLoopbackUdpFanout(t: ^testing.Test) {
 				return
 			}
 		}
-		let decRtp = match webrtc_lite.DecodeRtpPacket(plain.AsSlice()) {
+		let decRtp = match webrtc.DecodeRtpPacket(plain.AsSlice()) {
 			.Ok(p) => p
 			.Err(e) => {
 				t.Fail(e.ToString())

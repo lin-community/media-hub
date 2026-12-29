@@ -1,13 +1,13 @@
-//! Network-enabled root facade exports for `iot-media-hub` (`HAS_NET && HAS_THREADS`).
+//! Network-enabled root facade exports for `media-hub` (`HAS_NET && HAS_THREADS`).
 
 @file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 
 import std.net
-import webrtc_lite
-import iot_media_hub.ingest
-import iot_media_hub.iot
-import iot_media_hub.server
-import iot_media_hub.tls as hub_tls
+import webrtc
+import media_hub.ingest
+import media_hub.iot
+import media_hub.server
+import media_hub.tls as hub_tls
 
 // --- ingest (network) ---
 pub type UdpRtpMediaReceiver = ingest.UdpRtpMediaReceiver
@@ -27,11 +27,11 @@ pub type HubState = server.HubState
 pub type HubServer = server.HubServer
 pub type HubWebRtcUdpGateway = server.HubWebRtcUdpGateway
 
-pub fun SocketAddrToStunAddr(sa: net.SocketAddr) -> webrtc_lite.StunAddr {
+pub fun SocketAddrToStunAddr(sa: net.SocketAddr) -> webrtc.StunAddr {
 	server.SocketAddrToStunAddr(sa)
 }
 
-pub fun StunAddrToSocketAddr(sa: webrtc_lite.StunAddr) -> net.SocketAddr {
+pub fun StunAddrToSocketAddr(sa: webrtc.StunAddr) -> net.SocketAddr {
 	server.StunAddrToSocketAddr(sa)
 }
 

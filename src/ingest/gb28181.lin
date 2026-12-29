@@ -2,13 +2,13 @@
 //!
 //! Wires `gb28181.GbServer` (SIP Register/Digest-SM3/SHA-256/MD5 with monotonic `nc` anti-replay,
 //! Keepalive, Catalog, PTZ, INVITE/ACK/BYE) and `gb28181.PsDemuxer` / `Rfc4571Framer` directly
-//! into `iot-media-hub`'s `StreamRegistry`.
+//! into `media-hub`'s `StreamRegistry`.
 
 import gb28181
 import std.strings
-import iot_media_hub.core
-import iot_media_hub.iot
-import iot_media_hub.media
+import media_hub.core
+import media_hub.iot
+import media_hub.media
 
 /// Hard limits for untrusted GB/T 28181 MPEG-PS buffers.
 pub const MAX_MPEG_PS_BYTES: I64 = gb28181.MAX_ES_FRAME_BYTES
@@ -100,7 +100,7 @@ fun AppendElementaryToDemuxed(frames: List[gb28181.ElementaryFrame], out: List[D
 pub fun DemuxMpegPs(psBuf: Slice[U8]) -> List[DemuxedPsFrame] ! core.HubError {
 	let n = psBuf.Len()
 	if n > MAX_MPEG_PS_BYTES {
-		return .Err(core.NewHubError(.LimitExceeded, "iot-media-hub: MPEG-PS payload exceeds 4 MiB"))
+		return .Err(core.NewHubError(.LimitExceeded, "media-hub: MPEG-PS payload exceeds 4 MiB"))
 	}
 	if n == 0 {
 		return .Ok([])
@@ -116,7 +116,7 @@ pub fun DemuxMpegPs(psBuf: Slice[U8]) -> List[DemuxedPsFrame] ! core.HubError {
 		.Err(e) => return .Err(MapGbErr(e))
 	}
 	if esFrames.Len() == 0 {
-		return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: truncated or empty MPEG-PS stream"))
+		return .Err(core.NewHubError(.InvalidPacket, "media-hub: truncated or empty MPEG-PS stream"))
 	}
 	let out: List[DemuxedPsFrame] = []
 	AppendElementaryToDemuxed(esFrames, out)
@@ -615,7 +615,7 @@ def Gb28181SipServer {
 			.Message => {
 				let lowBody = req.body.ToAsciiLower()
 				if lowBody.Contains("<!doctype") || lowBody.Contains("<!entity") {
-					return .Err(core.NewHubError(.XxeDetected, "iot-media-hub: XXE blocked in GB28181 MESSAGE"))
+					return .Err(core.NewHubError(.XxeDetected, "media-hub: XXE blocked in GB28181 MESSAGE"))
 				}
 				if self.gbServer.GetDevice(devId).IsNone() {
 					return .Ok(gb28181.SipResponse.FromRequest(req, 403u16, "Forbidden"))
@@ -637,7 +637,7 @@ def Gb28181SipServer {
 			.Notify => {
 				let lowBody = req.body.ToAsciiLower()
 				if lowBody.Contains("<!doctype") || lowBody.Contains("<!entity") {
-					return .Err(core.NewHubError(.XxeDetected, "iot-media-hub: XXE blocked in GB28181 NOTIFY"))
+					return .Err(core.NewHubError(.XxeDetected, "media-hub: XXE blocked in GB28181 NOTIFY"))
 				}
 				match self.gbServer.HandleRequest(req, remoteAddr, nowSec) {
 					.Ok(r) => .Ok(r)
@@ -744,9 +744,9 @@ def Gb28181SipServer {
 		let req = match frame {
 			.Complete(.Request(r), _) => r
 			.Complete(.Response(_), _) => {
-				return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: expected SIP request, got response"))
+				return .Err(core.NewHubError(.InvalidPacket, "media-hub: expected SIP request, got response"))
 			}
-			.Incomplete => return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: incomplete SIP request frame"))
+			.Incomplete => return .Err(core.NewHubError(.InvalidPacket, "media-hub: incomplete SIP request frame"))
 		}
 		let resp = try self.HandleGbRequest(req, "127.0.0.1:5060", nowMs / 1000, var registry)
 		Gb28181SipServer.EncodeResponse(resp)

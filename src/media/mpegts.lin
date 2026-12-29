@@ -3,7 +3,7 @@
 
 import rtsp
 import std.strings
-import iot_media_hub.core
+import media_hub.core
 
 /// Standard MPEG-TS packet length in bytes.
 pub const TS_PACKET_SIZE: I64 = 188
@@ -284,7 +284,7 @@ def MpegTsMuxer {
 			return .Ok(.())
 		}
 		if out.Len() > MAX_TS_SEGMENT_BYTES - annexB.Len() - 1024 {
-			return .Err(core.NewHubError(.LimitExceeded, "iot-media-hub: MPEG-TS segment exceeds 8 MiB limit"))
+			return .Err(core.NewHubError(.LimitExceeded, "media-hub: MPEG-TS segment exceeds 8 MiB limit"))
 		}
 		let pes = List[U8].WithCapacity(19 + annexB.Len())
 		pes.Push(0x00u8)
@@ -312,7 +312,7 @@ def MpegTsMuxer {
 		}
 		let pesPayloadLen = 8 + adts.Len()
 		if pesPayloadLen > 65535 {
-			return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: AAC PES payload exceeds 64 KiB"))
+			return .Err(core.NewHubError(.InvalidPacket, "media-hub: AAC PES payload exceeds 64 KiB"))
 		}
 		let pes = List[U8].WithCapacity(6 + pesPayloadLen)
 		pes.Push(0x00u8)

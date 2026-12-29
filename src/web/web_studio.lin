@@ -9,16 +9,16 @@ import std.hash
 import std.rand
 import std.strings
 import svg
-import iot_media_hub.core
-import iot_media_hub.iot
-import iot_media_hub.media
+import media_hub.core
+import media_hub.iot
+import media_hub.media
 
 /// Generates a fresh 128-bit lowercase hexadecimal CSP nonce from the OS CSPRNG (`std.rand.Bytes`).
 pub fun GenerateStudioCspNonce() -> String {
 	match rand.Bytes(16) {
 		.Ok(bs) => core.HubHexLower(bs.AsSlice())
 		.Err(_) => {
-			let hex = hash.Sha256Hex("iot-media-hub-csp-nonce-fallback".Bytes())
+			let hex = hash.Sha256Hex("media-hub-csp-nonce-fallback".Bytes())
 			hex.Slice(0, 32)
 		}
 	}
@@ -318,7 +318,7 @@ pub fun RenderStudioDashboardHtmlWithNonce(
 	sb.Append("GB/T 28181 SM3 + MPEG-PS</span>")
 	sb.Append(#"<span class="imh-pill">"#)
 	sb.Append(radioIcon)
-	sb.Append("WebRTC-Lite WHIP/WHEP SFU</span>")
+	sb.Append("WebRTC WHIP/WHEP SFU</span>")
 	sb.Append(#"<span class="imh-pill">"#)
 	sb.Append(videoIcon)
 	sb.Append("FLV · LL-HLS · Playable .ts</span>")

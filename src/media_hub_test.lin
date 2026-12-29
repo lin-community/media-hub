@@ -1,7 +1,7 @@
 @file:When(BuildTarget.IS_TEST)
 
 import lin_link
-import media_player
+import player
 import rtsp
 import std.net
 import std.strings
@@ -312,7 +312,7 @@ fun TestVp8DipMediaPlayerAvSync40msAndGuiKitRender(t: ^testing.Test) {
 	}
 	console.player.Play(0)
 
-	// Encode real VP8 keyframe via `video` and decode via `Vp8VideoCodec` implementing `media_player.VideoCodec` DIP!
+	// Encode real VP8 keyframe via `video` and decode via `Vp8VideoCodec` implementing `player.VideoCodec` DIP!
 	let rgba = MakeTestRgba(32, 32, 12u8)
 	var lastHash: U64 = 0u64
 	var frameIdx: I64 = 0
@@ -615,7 +615,7 @@ fun TestLiveMultiProtocolServerHttpRtmpRtspAndRace(t: ^testing.Test) {
 	let dig = rtsp.ComputeDigestResponse(
 		.Sha256,
 		"admin",
-		"iot-media-hub",
+		"media-hub",
 		"hubpass",
 		"DESCRIBE",
 		uri,
@@ -624,7 +624,7 @@ fun TestLiveMultiProtocolServerHttpRtmpRtspAndRace(t: ^testing.Test) {
 		"cn1",
 		"auth",
 	)
-	let authDesc = "DESCRIBE ${uri} RTSP/1.0\r\nCSeq: 3\r\nAuthorization: Digest username=\"admin\", realm=\"iot-media-hub\", nonce=\"${nonce}\", uri=\"${uri}\", response=\"${dig}\", qop=auth, nc=00000001, cnonce=\"cn1\"\r\n\r\n"
+	let authDesc = "DESCRIBE ${uri} RTSP/1.0\r\nCSeq: 3\r\nAuthorization: Digest username=\"admin\", realm=\"media-hub\", nonce=\"${nonce}\", uri=\"${uri}\", response=\"${dig}\", qop=auth, nc=00000001, cnonce=\"cn1\"\r\n\r\n"
 	rBuf.Clear()
 	t.Assert(TestWriteAllTcp(var rtspConn, authDesc.Bytes()))
 	_ = rtspConn.Read(rBuf, 2048)
@@ -761,7 +761,7 @@ fun TestAdversarialTruncatedBuffersAndInputValidation(t: ^testing.Test) {
 		// GB28181 SIP truncated/garbage bytes MUST fail cleanly
 		t.Assert(IsHubErr(gw.RegisterGb28181Sip(buf.AsSlice(), "cam_fuzz"), .IotFailed))
 		// VP8 decoder MUST reject truncated/garbage bitstreams cleanly
-		let badPkt = media_player.EncodedPacket{
+		let badPkt = player.EncodedPacket{
 			ptsUs: 0
 			dtsUs: 0
 			keyframe: true
@@ -1113,7 +1113,7 @@ fun TestConcurrentMultiClientServerUnderRace(t: ^testing.Test) {
 		let dig = rtsp.ComputeDigestResponse(
 			.Sha256,
 			"admin",
-			"iot-media-hub",
+			"media-hub",
 			"hubpass",
 			m,
 			uri,
@@ -1129,7 +1129,7 @@ fun TestConcurrentMultiClientServerUnderRace(t: ^testing.Test) {
 		} else {
 			""
 		}
-		let req = "${m} ${uri} RTSP/1.0\r\nCSeq: ${mi + 2}\r\n${extra}Authorization: Digest username=\"admin\", realm=\"iot-media-hub\", nonce=\"${nonce}\", uri=\"${uri}\", response=\"${dig}\", qop=auth, nc=${nc}, cnonce=\"cn_race\"\r\n\r\n"
+		let req = "${m} ${uri} RTSP/1.0\r\nCSeq: ${mi + 2}\r\n${extra}Authorization: Digest username=\"admin\", realm=\"media-hub\", nonce=\"${nonce}\", uri=\"${uri}\", response=\"${dig}\", qop=auth, nc=${nc}, cnonce=\"cn_race\"\r\n\r\n"
 		buf.Clear()
 		t.Assert(TestWriteAllTcp(var rc, req.Bytes()))
 		_ = rc.Read(buf, 2048)

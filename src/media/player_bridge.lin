@@ -1,16 +1,16 @@
 //! Cross-layer DIP proof (`Spec 84 §2.3 #2`): pure-Lin `video` VP8 codec implementing
-//! `media_player.VideoCodec`, driving `media_player.MediaPlayer` (`<= 40ms` AudioMaster A/V sync,
+//! `player.VideoCodec`, driving `player.MediaPlayer` (`<= 40ms` AudioMaster A/V sync,
 //! 3-band EQ, LRC lyrics) and `gui-kit` native desktop player rendering (`SoftwareSurface`).
 
 import gui_kit
-import media_player
+import player
 import std.strings
 import video
-import iot_media_hub.core
+import media_hub.core
 
-// --- Cross-Layer DIP: `video` VP8 Implementing `media_player.VideoCodec` ---
+// --- Cross-Layer DIP: `video` VP8 Implementing `player.VideoCodec` ---
 
-/// Pure-Lin VP8 video decoder implementing `media_player.VideoCodec` (`Spec 84 §2.3 #2`).
+/// Pure-Lin VP8 video decoder implementing `player.VideoCodec` (`Spec 84 §2.3 #2`).
 pub struct Vp8VideoCodec {
 	limits: video.VideoLimits
 	pub decodedCount: I64
@@ -22,21 +22,18 @@ def Vp8VideoCodec {
 	}
 }
 
-def Vp8VideoCodec: media_player.VideoCodec {
+def Vp8VideoCodec: player.VideoCodec {
 	pub fun Name(self) -> String {
 		"lin-pure-vp8"
 	}
 
-	pub fun DecodeFrame(
-		var self,
-		pkt: media_player.EncodedPacket,
-	) -> ?media_player.VideoFrame ! media_player.MediaError {
-		try media_player.ValidatePacket(pkt)
+	pub fun DecodeFrame(var self, pkt: player.EncodedPacket) -> ?player.VideoFrame ! player.MediaError {
+		try player.ValidatePacket(pkt)
 		let yuv = match video.DecodeVp8Keyframe(pkt.data.AsSlice(), self.limits) {
 			.Ok(f) => f
-			.Err(e) => return .Err(media_player.NewError(.DecodeError, "vp8 decode failed: ${e.message}"))
+			.Err(e) => return .Err(player.NewError(.DecodeError, "vp8 decode failed: ${e.message}"))
 		}
-		try media_player.ValidateFrameDims(yuv.width, yuv.height)
+		try player.ValidateFrameDims(yuv.width, yuv.height)
 		let yLen = yuv.y.Len()
 		let uLen = yuv.u.Len()
 		let vLen = yuv.v.Len()
@@ -45,7 +42,7 @@ def Vp8VideoCodec: media_player.VideoCodec {
 		packed.AppendSlice(yuv.u.AsSlice())
 		packed.AppendSlice(yuv.v.AsSlice())
 		self.decodedCount += 1
-		.Ok(.Some(media_player.VideoFrame{
+		.Ok(.Some(player.VideoFrame{
 			width: yuv.width
 			height: yuv.height
 			ptsUs: pkt.ptsUs
@@ -59,13 +56,13 @@ def Vp8VideoCodec: media_player.VideoCodec {
 	}
 }
 
-/// Encodes an RGBA8888 test/live frame into a VP8 keyframe `media_player.EncodedPacket`.
+/// Encodes an RGBA8888 test/live frame into a VP8 keyframe `player.EncodedPacket`.
 pub fun EncodeRgbaToVp8Packet(
 	width: I64,
 	height: I64,
 	rgba: Slice[U8],
 	ptsUs: I64,
-) -> media_player.EncodedPacket ! core.HubError {
+) -> player.EncodedPacket ! core.HubError {
 	let limits = video.VideoLimits.Default()
 	let yuv = match video.RgbaToYuv420p(rgba, width, height, .Bt601, limits) {
 		.Ok(f) => f
@@ -75,7 +72,7 @@ pub fun EncodeRgbaToVp8Packet(
 		.Ok(b) => b
 		.Err(e) => return .Err(core.NewHubError(.CodecFailed, e.message))
 	}
-	.Ok(media_player.EncodedPacket{
+	.Ok(player.EncodedPacket{
 		ptsUs: ptsUs
 		dtsUs: ptsUs
 		keyframe: true
@@ -87,7 +84,7 @@ pub fun EncodeRgbaToVp8Packet(
 pub fun PackRgbaBytesToU32Into(rgba: Slice[U8], dst: List[U32]) -> Unit ! core.HubError {
 	let n = rgba.Len()
 	if (n & 3) != 0 {
-		return .Err(core.NewHubError(.InvalidPacket, "iot-media-hub: RGBA buffer length not divisible by 4"))
+		return .Err(core.NewHubError(.InvalidPacket, "media-hub: RGBA buffer length not divisible by 4"))
 	}
 	dst.Clear()
 	var i: I64 = 0
@@ -98,15 +95,15 @@ pub fun PackRgbaBytesToU32Into(rgba: Slice[U8], dst: List[U32]) -> Unit ! core.H
 	.Ok(.())
 }
 
-// --- Native Desktop Player Console (`media-player` + `video` VP8 + `gui-kit`) ---
+// --- Native Desktop Player Console (`player` + `video` VP8 + `gui-kit`) ---
 
-/// End-to-end cross-platform player session uniting `media_player.MediaPlayer`, `Vp8VideoCodec`,
+/// End-to-end cross-platform player session uniting `player.MediaPlayer`, `Vp8VideoCodec`,
 /// 3-band EQ, LRC lyric synchronization, and `gui-kit` headless `SoftwareSurface` rendering.
 pub struct DesktopPlayerConsole {
-	pub player: media_player.MediaPlayer
+	pub player: player.MediaPlayer
 	pub codec: Vp8VideoCodec
-	pub eq: media_player.ThreeBandEq
-	pub lyrics: List[media_player.LrcLine]
+	pub eq: player.ThreeBandEq
+	pub lyrics: List[player.LrcLine]
 	pub surface: gui_kit.SoftwareSurface
 	pub theme: gui_kit.ThemeTokens
 	codecLabel: String
@@ -121,12 +118,12 @@ pub struct DesktopPlayerConsole {
 def DesktopPlayerConsole {
 	pub fun New(width: I64, height: I64, lrcText: String) -> DesktopPlayerConsole ! core.HubError {
 		let lyrics = if lrcText.Bytes().Len() > 0 {
-			match media_player.ParseLrc(lrcText) {
+			match player.ParseLrc(lrcText) {
 				.Ok(ls) => ls
 				.Err(e) => return .Err(core.NewHubError(.CodecFailed, e.message))
 			}
 		} else {
-			List[media_player.LrcLine].New()
+			List[player.LrcLine].New()
 		}
 		let theme = gui_kit.DefaultThemeTokens(.Dark)
 		let tracks = List[gui_kit.TimelineTrack].WithCapacity(2)
@@ -143,9 +140,9 @@ def DesktopPlayerConsole {
 			color: theme.success
 		})
 		.Ok(DesktopPlayerConsole{
-			player: media_player.MediaPlayer.New(.AudioMaster)
+			player: player.MediaPlayer.New(.AudioMaster)
 			codec: Vp8VideoCodec.New()
-			eq: media_player.ThreeBandEq.New(48000, 3.0, 0.5, 2.0)
+			eq: player.ThreeBandEq.New(48000, 3.0, 0.5, 2.0)
 			lyrics: lyrics
 			surface: gui_kit.SoftwareSurface.New(width, height)
 			theme: theme
@@ -165,18 +162,18 @@ def DesktopPlayerConsole {
 	pub fun StepPlaybackAndRender(
 		var self,
 		wallUs: I64,
-		videoPkt: media_player.EncodedPacket,
+		videoPkt: player.EncodedPacket,
 		audioSamples: List[F32],
 		audioPtsUs: I64,
 		durationMs: I64,
 	) -> U64 ! core.HubError {
 		// 1) Process audio through gain + 3-band EQ + VU meter and push to AudioMaster clock
 		let sl = audioSamples.AsSlice()
-		media_player.ApplyGainBalanceInPlace(sl, 2, 0.9 as F32, 0.0 as F32, false)
+		player.ApplyGainBalanceInPlace(sl, 2, 0.9 as F32, 0.0 as F32, false)
 		self.eq.ProcessInPlace(sl)
-		let vu = media_player.ComputeVuLevel(sl)
+		let vu = player.ComputeVuLevel(sl)
 		self.lastVuPeak = vu.peak
-		let chunk = media_player.AudioChunk{
+		let chunk = player.AudioChunk{
 			sampleRate: 48000
 			channels: 2
 			ptsUs: audioPtsUs
@@ -188,7 +185,7 @@ def DesktopPlayerConsole {
 		}
 		_ = self.player.PopAudioChunk()
 
-		// 2) Decode VP8 packet through `media_player.VideoCodec` DIP trait
+		// 2) Decode VP8 packet through `player.VideoCodec` DIP trait
 		_ = match self.player.PushVideoPacket[Vp8VideoCodec](videoPkt, var self.codec) {
 			.Ok(_) => 0
 			.Err(e) => return .Err(core.NewHubError(.CodecFailed, e.message))
@@ -197,7 +194,7 @@ def DesktopPlayerConsole {
 		// 3) Advance A/V synchronizer and resolve synchronized LRC lyric
 		let maybeFrame = self.player.TickVideo(wallUs)
 		let curPtsUs = self.player.sync.clock.CurrentPtsUs(wallUs)
-		let lrcIdx = media_player.LyricAtPtsUs(self.lyrics.AsSlice(), curPtsUs)
+		let lrcIdx = player.LyricAtPtsUs(self.lyrics.AsSlice(), curPtsUs)
 		if lrcIdx >= 0 && lrcIdx < self.lyrics.Len() {
 			self.currentLyric = self.lyrics[lrcIdx].text
 		}
@@ -236,7 +233,7 @@ def DesktopPlayerConsole {
 					}
 				}
 				let raw = vf.data.AsSlice()
-				_ = match media_player.Yuv420ToRgba8888Into(
+				_ = match player.Yuv420ToRgba8888Into(
 					raw[0..ySize],
 					raw[ySize..ySize + uvSize],
 					raw[ySize + uvSize..ySize + uvSize * 2],

@@ -1,22 +1,22 @@
-//! `iot-media-hub` root facade re-exporting core, media, ingest, IoT, and web studio APIs.
+//! `media-hub` root facade re-exporting core, media, ingest, IoT, and web studio APIs.
 //!
 //! Submodules (strict acyclic DAG):
-//! - `iot_media_hub.core`: error types, stream ID validation, JSON/hex/hash/decimal helpers
-//! - `iot_media_hub.media`: MPEG-TS muxer, GOP instant-start stream hub, VP8 desktop player bridge
-//! - `iot_media_hub.iot`: Modbus/TSDB IoT gateway, embedded MQTT broker, FEC co-hosting & danmaku
-//! - `iot_media_hub.webrtc`: `webrtc-lite` WHIP/WHEP signaling + ICE/DTLS/SRTP/SFU stream hub adapter
-//! - `iot_media_hub.web`: zero-CDN `loom-ui` + `svg`/`icons`/`chart` CSP-nonce studio dashboard & JSON APIs
-//! - `iot_media_hub.server`: concurrent HTTP/WHIP/WHEP/RTMP/RTSP & WebRTC UDP gateway (`HAS_NET && HAS_THREADS`)
-//! - `iot_media_hub.ingest`: UDP RTP/RTCP receiver and `gb28181` SIP/SM3/Catalog/INVITE & MPEG-PS/RTP bridge
-//! - `iot_media_hub.tls`: native TLS 1.3 (+mTLS) HTTPS and RTMPS listeners (`HAS_NET && HAS_THREADS`)
+//! - `media_hub.core`: error types, stream ID validation, JSON/hex/hash/decimal helpers
+//! - `media_hub.media`: MPEG-TS muxer, GOP instant-start stream hub, VP8 desktop player bridge
+//! - `media_hub.iot`: Modbus/TSDB IoT gateway, embedded MQTT broker, FEC co-hosting & danmaku
+//! - `media_hub.webrtc`: `webrtc` WHIP/WHEP signaling + ICE/DTLS/SRTP/SFU stream hub adapter
+//! - `media_hub.web`: zero-CDN `loom-ui` + `svg`/`icons`/`chart` CSP-nonce studio dashboard & JSON APIs
+//! - `media_hub.server`: concurrent HTTP/WHIP/WHEP/RTMP/RTSP & WebRTC UDP gateway (`HAS_NET && HAS_THREADS`)
+//! - `media_hub.ingest`: UDP RTP/RTCP receiver and `gb28181` SIP/SM3/Catalog/INVITE & MPEG-PS/RTP bridge
+//! - `media_hub.tls`: native TLS 1.3 (+mTLS) HTTPS and RTMPS listeners (`HAS_NET && HAS_THREADS`)
 
-import iot_media_hub.core as hub_core
-import iot_media_hub.ingest
-import iot_media_hub.iot
-import iot_media_hub.media
-import iot_media_hub.web
-import iot_media_hub.webrtc as hub_webrtc
-import media_player
+import media_hub.core as hub_core
+import media_hub.ingest
+import media_hub.iot
+import media_hub.media
+import media_hub.web
+import media_hub.webrtc as hub_webrtc
+import player
 import rtsp
 
 // --- core ---
@@ -95,12 +95,7 @@ pub fun MuxGopToMpegTsSegment(sps: Slice[U8], pps: Slice[U8], frames: Slice[rtsp
 	media.MuxGopToMpegTsSegment(sps, pps, frames)
 }
 
-pub fun EncodeRgbaToVp8Packet(
-	width: I64,
-	height: I64,
-	rgba: Slice[U8],
-	ptsUs: I64,
-) -> media_player.EncodedPacket ! HubError {
+pub fun EncodeRgbaToVp8Packet(width: I64, height: I64, rgba: Slice[U8], ptsUs: I64) -> player.EncodedPacket ! HubError {
 	media.EncodeRgbaToVp8Packet(width, height, rgba, ptsUs)
 }
 
