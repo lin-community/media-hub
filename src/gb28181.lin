@@ -404,6 +404,11 @@ def Gb28181SipServer {
 		""
 	}
 
+	/// Returns the number of currently active (non-closed) SIP sessions.
+	pub fun ActiveSessionCount(self) -> I64 {
+		self.sessions.Len()
+	}
+
 	/// Processes a raw SIP request (`REGISTER`, `MESSAGE`, `INVITE`, `ACK`, `BYE`) enforcing Digest
 	/// authentication (`nc` anti-replay) on `REGISTER` and wiring `INVITE`/`ACK` into `registry`.
 	pub fun HandleSipRequest(
@@ -471,6 +476,16 @@ def Gb28181SipServer {
 				if !self.devices.Has(devId) {
 					return .Ok(Gb28181SipServer.FormatSipResp(403, "Forbidden", req, "", "", ""))
 				}
+				// Prune any closed sessions before checking capacity to prevent long-run 503 exhaustion.
+				let closedIds: List[String] = []
+				for cid, existing in self.sessions {
+					if existing.state == .Closed {
+						closedIds.Push(cid)
+					}
+				}
+				for cid in closedIds {
+					_ = self.sessions.Delete(cid)
+				}
 				if !self.sessions.Has(req.callId) && self.sessions.Len() >= MAX_REGISTERED_CAMERAS * 2 {
 					return .Ok(Gb28181SipServer.FormatSipResp(503, "Service Unavailable", req, "", "", ""))
 				}
@@ -515,14 +530,8 @@ def Gb28181SipServer {
 			}
 			.Bye => {
 				match self.sessions.Get(req.callId) {
-					.Some(sess) => {
-						self.sessions.Set(req.callId, GbSipSession{
-							callId: sess.callId
-							deviceId: sess.deviceId
-							streamId: sess.streamId
-							ssrc10: sess.ssrc10
-							state: .Closed
-						})
+					.Some(_) => {
+						_ = self.sessions.Delete(req.callId)
 						.Ok(Gb28181SipServer.FormatSipResp(200, "OK", req, "", "", ""))
 					}
 					.None => .Ok(Gb28181SipServer.FormatSipResp(481, "Call/Transaction Does Not Exist", req, "", "", ""))

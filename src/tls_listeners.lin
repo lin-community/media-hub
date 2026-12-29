@@ -455,7 +455,8 @@ fun HandleRtmpsConn(tcp0: net.TcpStream, srvCfg: tls.TlsServerConfig, state: ^sy
 
 	var demux = rtsp.RtmpChunkDemuxer.New()
 	let rxBuf = List[U8].WithCapacity(8192)
-	var streamKey = "demo"
+	var streamKey = ""
+	var publishAccepted = false
 	let msgs = List[rtsp.RtmpMessage].New()
 
 	for rxBuf.Len() < MAX_RTMP_INGEST_BYTES {
@@ -511,21 +512,29 @@ fun HandleRtmpsConn(tcp0: net.TcpStream, srvCfg: tls.TlsServerConfig, state: ^sy
 											_ = stream.WriteAll(w)
 										}
 									} else if cmdName == "publish" {
+										var parsedKey = ""
 										if let .Ok(rObj) = rtsp.DecodeAmf0(m.payload.AsSlice(), rTx.nextOffset) {
 											if let .Ok(rKey) = rtsp.DecodeAmf0(m.payload.AsSlice(), rObj.nextOffset) {
 												if let .StringVal(sk) = rKey.value {
-													if ValidateStreamId(sk).IsOk() {
-														streamKey = sk
-													}
+													parsedKey = sk
 												}
 											}
 										}
+										if ValidateStreamId(parsedKey).IsErr() {
+											SendRtmpsResultCmd(var stream, 0.0, "NetStream.Publish.BadName")
+											return
+										}
+										streamKey = parsedKey
+										publishAccepted = true
 										SendRtmpsResultCmd(var stream, 0.0, "NetStream.Publish.Start")
 									}
 								}
 							}
 						}
 					} else if m.msgType == rtsp.RTMP_MSG_VIDEO && m.payload.Len() > 0 {
+						if !publishAccepted || streamKey.Len() == 0 {
+							return
+						}
 						let sk = streamKey
 						let ts = m.timestamp
 						let pay = m.payload

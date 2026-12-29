@@ -258,11 +258,8 @@ fun TestV02Gb28181MpegPsDemuxAndSipStateMachine(t: ^testing.Test) {
 		}
 	}
 	t.Equal(rBye.statusCode, 200)
-	if let .Some(s) = sipSrv.sessions.Get("media-call-1") {
-		t.Assert(s.state == .Closed)
-	} else {
-		t.Fail("expected closed GB SIP session")
-	}
+	t.Assert(sipSrv.sessions.Get("media-call-1").IsNone())
+	t.Equal(sipSrv.ActiveSessionCount(), 0)
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)

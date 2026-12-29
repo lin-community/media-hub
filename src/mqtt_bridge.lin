@@ -18,6 +18,16 @@ pub struct MqttControlCommand {
 	pub payload: String
 }
 
+/// Configuration for the embedded `smart-mqtt` Broker bridge.
+pub struct IotMqttConfig {
+	/// Allow anonymous MQTT CONNECT packets (default `true` for local dev/demo; set `false` with `users` in production).
+	pub allowAnonymous: Bool = true
+	/// Optional static username -> password credentials enforced via `smart_mqtt.StaticUsersAuth`.
+	pub users: Map[String, String] = [:]
+	pub maxClients: I64 = 256
+	pub maxPacketBytes: I64 = 65536
+}
+
 /// Embedded `smart-mqtt` Broker bridge uniting `IotGateway` Modbus/TSDB telemetry & GOP-linked
 /// alarms with real MQTT 3.1.1 / 5.0 Pub/Sub clients.
 pub struct IotMqttHub {
@@ -28,11 +38,20 @@ pub struct IotMqttHub {
 def IotMqttHub {
 	/// Constructs an embedded `smart-mqtt` broker listening on `listenAddr` (e.g. `"127.0.0.1:0"`).
 	pub fun New(listenAddr: String) -> IotMqttHub ! HubError {
+		IotMqttHub.NewWithConfig(listenAddr, IotMqttConfig{})
+	}
+
+	/// Constructs an embedded `smart-mqtt` broker with explicit anonymous/authentication settings.
+	/// Fails closed if `allowAnonymous == false` and `users` is empty.
+	pub fun NewWithConfig(listenAddr: String, cfg: IotMqttConfig) -> IotMqttHub ! HubError {
+		if !cfg.allowAnonymous && cfg.users.Len() == 0 {
+			return .Err(NewHubError(.InvalidConfig, "mqtt auth required: provide users when allowAnonymous is false"))
+		}
 		let opts = smart_mqtt.BrokerOptions{
 			listenAddr: listenAddr
-			allowAnonymous: true
-			maxClients: 256
-			maxPacketBytes: 65536
+			allowAnonymous: cfg.allowAnonymous
+			maxClients: cfg.maxClients
+			maxPacketBytes: cfg.maxPacketBytes
 		}
 		match opts.Validate() {
 			.Ok(_) => {}
@@ -40,7 +59,7 @@ def IotMqttHub {
 		}
 		let cmdLog = box sync.RwLock[List[MqttControlCommand]].New(List[MqttControlCommand].New())
 		let logRef = cmdLog
-		let broker = smart_mqtt.Broker.New(opts).OnPublish((ci: smart_mqtt.ClientInfo, pkt: mqtt.PublishPacket) => {
+		var broker = smart_mqtt.Broker.New(opts).OnPublish((ci: smart_mqtt.ClientInfo, pkt: mqtt.PublishPacket) => {
 			if pkt.topic.StartsWith("iot/") && pkt.topic.EndsWith("/cmd") {
 				let payStr = String.FromBytes(pkt.payload.AsSlice())
 				_ = logRef.WithWrite((list: ^List[MqttControlCommand]) => {
@@ -58,6 +77,9 @@ def IotMqttHub {
 				})
 			}
 		})
+		if cfg.users.Len() > 0 {
+			broker = broker.WithAuth(smart_mqtt.StaticUsersAuth(cfg.users))
+		}
 		.Ok(IotMqttHub{ broker: broker; commands: cmdLog })
 	}
 

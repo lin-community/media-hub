@@ -1,0 +1,281 @@
+@file:When(BuildTarget.IS_TEST)
+
+import mqtt
+import rtsp
+import std.net
+import std.strings
+import std.testing
+import tls
+
+@Test
+fun TestHardeningGb28181ByeReclaimsClosedSessions(t: ^testing.Test) {
+	var reg = StreamRegistry.New()
+	let devId = "34020000001320000099"
+	var sipSrv = Gb28181SipServer.New(
+		"3402000000",
+		devId,
+		"gb-secret-pass",
+		"gb28181-sip-secret-key-2026".Bytes(),
+		"127.0.0.1",
+		30000u16,
+	)
+	defer sipSrv.Close()
+
+	let baseReg = "REGISTER sip:34020000002000000001@127.0.0.1:5060 SIP/2.0\r\n" +
+		"Via: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-h1\r\n" + "From: <sip:" + devId +
+		"@3402000000>;tag=h1\r\n" + "To: <sip:" + devId + "@3402000000>\r\n" +
+		"Call-ID: reg-h1\r\nCSeq: 1 REGISTER\r\nContent-Length: 0\r\n\r\n"
+	let r401 = match sipSrv.HandleSipRequest(baseReg.Bytes(), 1000, var reg) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(r401.statusCode, 401)
+	let nStart = (r401.wire.IndexOf("nonce=\"") ?? 0) + 7
+	let r1Bytes = r401.wire.Bytes()
+	var nEnd = nStart
+	for nEnd < r1Bytes.Len() && r1Bytes[nEnd] != b'"' {
+		nEnd += 1
+	}
+	let nonce = String.FromBytes(r1Bytes[nStart..nEnd])
+	let uri = "sip:34020000002000000001@127.0.0.1:5060"
+	let respHex = rtsp.ComputeDigestResponse(
+		.Sha256,
+		devId,
+		"3402000000",
+		"gb-secret-pass",
+		"REGISTER",
+		uri,
+		nonce,
+		"00000001",
+		"cn1",
+		"auth",
+	)
+	let authReg = "REGISTER " + uri + " SIP/2.0\r\n" +
+		"Via: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-h2\r\n" + "From: <sip:" + devId +
+		"@3402000000>;tag=h1\r\n" + "To: <sip:" + devId + "@3402000000>\r\n" +
+		"Call-ID: reg-h1\r\nCSeq: 2 REGISTER\r\n" + "Authorization: Digest username=\"" + devId +
+		#"", realm="3402000000", nonce=""# + nonce + #"", uri=""# + uri + #"", response=""# +
+		respHex + "\", qop=auth, nc=00000001, cnonce=\"cn1\"\r\nContent-Length: 0\r\n\r\n"
+	let r200 = match sipSrv.HandleSipRequest(authReg.Bytes(), 1100, var reg) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(r200.statusCode, 200)
+
+	// Run well past MAX_REGISTERED_CAMERAS * 2 INVITE -> BYE cycles without hitting 503!
+	let cycles = MAX_REGISTERED_CAMERAS * 2 + 10
+	var i: I64 = 0
+	for i < cycles {
+		let cid = "cycle-" + i.ToString()
+		let inv = "INVITE sip:" + devId + "@127.0.0.1:5060 SIP/2.0\r\n" +
+			"Via: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-i" + i.ToString() + "\r\n" +
+			"From: <sip:" + devId + "@3402000000>;tag=ti\r\n" + "To: <sip:" + devId +
+			"@3402000000>\r\n" + "Call-ID: " + cid +
+			"\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"
+		match sipSrv.HandleSipRequest(inv.Bytes(), 2000 + i * 10, var reg) {
+			.Ok(r) => t.Equal(r.statusCode, 200)
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		let bye = "BYE sip:" + devId + "@127.0.0.1:5060 SIP/2.0\r\n" +
+			"Via: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-b" + i.ToString() + "\r\n" +
+			"From: <sip:" + devId + "@3402000000>;tag=ti\r\n" + "To: <sip:" + devId +
+			"@3402000000>\r\n" + "Call-ID: " + cid + "\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n"
+		match sipSrv.HandleSipRequest(bye.Bytes(), 2005 + i * 10, var reg) {
+			.Ok(r) => t.Equal(r.statusCode, 200)
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		i += 1
+	}
+	t.Equal(sipSrv.ActiveSessionCount(), 0)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestHardeningRtmpsInvalidPublishRejectedAndMqttAuth(t: ^testing.Test) {
+	// 1. IotMqttHub fail-closed when allowAnonymous=false without users
+	t.Assert(IotMqttHub.NewWithConfig("127.0.0.1:0", IotMqttConfig{ allowAnonymous: false }).IsErr())
+
+	// 2. IotMqttHub with allowAnonymous=false + user credentials rejects anonymous and accepts valid auth
+	let users: Map[String, String] = [:]
+	users.Set("sensor01", "StrongMqttPass!2026")
+	var authHub = match IotMqttHub.NewWithConfig("127.0.0.1:0", IotMqttConfig{ allowAnonymous: false; users: users }) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let mPort = match authHub.Start() {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer authHub.Stop()
+
+	var anonOpts = mqtt.Options.Default()
+	anonOpts.host = "127.0.0.1"
+	anonOpts.port = mPort as I64
+	anonOpts.clientId = "anon-probe"
+	anonOpts.protocol = .V311
+	anonOpts.readTimeoutMs = 2000
+	anonOpts.writeTimeoutMs = 2000
+	t.Assert(mqtt.Client.ConnectWithOptions(anonOpts).IsErr())
+
+	let pwBytes = List[U8].New()
+	pwBytes.AppendSlice("StrongMqttPass!2026".Bytes())
+	var authOpts = mqtt.Options.Default()
+	authOpts.host = "127.0.0.1"
+	authOpts.port = mPort as I64
+	authOpts.clientId = "sensor-ok"
+	authOpts.username = .Some("sensor01")
+	authOpts.password = .Some(pwBytes)
+	authOpts.protocol = .V311
+	authOpts.readTimeoutMs = 3000
+	authOpts.writeTimeoutMs = 3000
+	var okCli = match mqtt.Client.ConnectWithOptions(authOpts) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("authenticated mqtt client failed: " + e.ToString())
+			return
+		}
+	}
+	okCli.Close()
+
+	// 3. RTMPS invalid publish stream key rejected with BadName and MUST NOT write to "demo"
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let srvCertPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	let srvKeyPem = match tls.EncodeEd25519Pkcs8Pem(srvCfg.ed25519Seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var cfg = HubServerConfig.Default()
+	cfg.httpListenAddr = "127.0.0.1:0"
+	cfg.rtmpListenAddr = "127.0.0.1:0"
+	cfg.rtspListenAddr = "127.0.0.1:0"
+	var hub = match HubServer.Start(cfg) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer hub.Stop()
+
+	let demoFramesBefore = hub.SharedState().WithRead((st: ^HubState) => {
+		let idx = st.registry.FindIndex("demo")
+		if idx < 0 {
+			0
+		} else {
+			st.registry.streams[idx].totalFrames
+		}
+	})
+	let rtmpsCfg = HubTlsConfig{
+		certPem: srvCertPem
+		keyPem: srvKeyPem
+		requireClientAuth: false
+		clientRootCaPem: ""
+		alpnProtocols: []
+	}
+	var rtmpsSrv = match HubRtmpsServer.Start("127.0.0.1:0", rtmpsCfg, hub.SharedState()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer rtmpsSrv.Stop()
+
+	let rSa = match net.SocketAddr.Parse(rtmpsSrv.listenAddr) {
+		.Some(a) => a
+		.None => return
+	}
+	var cliCfg = tls.TlsClientConfig.Default()
+	cliCfg.serverName = "localhost"
+	t.Assert(cliCfg.AddRootCaPem(srvCertPem).IsOk())
+	var strm = match tls.TlsClient.Connect("127.0.0.1", rSa.port as I64, cliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	defer strm.Close()
+
+	let c0c1 = List[U8].WithCapacity(1 + rtsp.RTMP_HANDSHAKE_LEN)
+	c0c1.Push(rtsp.RTMP_VERSION)
+	var hi: I64 = 0
+	for hi < rtsp.RTMP_HANDSHAKE_LEN {
+		c0c1.Push((hi & 0xFF) as U8)
+		hi += 1
+	}
+	t.Assert(strm.WriteAll(c0c1).IsOk())
+	let s0s1s2 = List[U8].WithCapacity(1 + rtsp.RTMP_HANDSHAKE_LEN * 2)
+	t.Assert(ReadExactTls(var strm, 1 + rtsp.RTMP_HANDSHAKE_LEN * 2, s0s1s2))
+	let c2 = List[U8].WithCapacity(rtsp.RTMP_HANDSHAKE_LEN)
+	c2.AppendSlice(s0s1s2.AsSlice()[1..1 + rtsp.RTMP_HANDSHAKE_LEN])
+	t.Assert(strm.WriteAll(c2).IsOk())
+
+	let badPub = List[U8].New()
+	_ = rtsp.EncodeAmf0(.StringVal("publish"), badPub)
+	_ = rtsp.EncodeAmf0(.Number(2.0), badPub)
+	_ = rtsp.EncodeAmf0(.Null, badPub)
+	_ = rtsp.EncodeAmf0(.StringVal("../illegal"), badPub)
+	let badWire = match rtsp.MuxRtmpMessage(3u32, 0u32, rtsp.RTMP_MSG_CMD_AMF0, 1u32, badPub.AsSlice(), 128) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	t.Assert(strm.WriteAll(badWire).IsOk())
+
+	let avcPay: Array[U8, 11] = [
+		0x17u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x65u8, 0x88u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8,
+	]
+	let vidWire = match rtsp.MuxRtmpMessage(4u32, 100u32, rtsp.RTMP_MSG_VIDEO, 1u32, avcPay.AsSlice(), 128) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	_ = strm.WriteAll(vidWire)
+	let replyBuf = List[U8].New()
+	if let .Ok(chunk) = strm.Read(512) {
+		replyBuf.AppendSlice(chunk.AsSlice())
+	}
+	let replyStr = String.FromBytes(replyBuf.AsSlice())
+	t.Assert(replyStr.Contains("NetStream.Publish.BadName"))
+	let demoFramesAfter = hub.SharedState().WithRead((st: ^HubState) => {
+		let idx = st.registry.FindIndex("demo")
+		if idx < 0 {
+			0
+		} else {
+			st.registry.streams[idx].totalFrames
+		}
+	})
+	t.Equal(demoFramesAfter, demoFramesBefore)
+}
