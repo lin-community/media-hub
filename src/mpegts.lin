@@ -1,0 +1,376 @@
+//! Standards-compliant ISO/IEC 13818-1 188-byte MPEG-TS muxer for playable HLS `.ts` segments
+//! (PAT, PMT with CRC-32/MPEG-2, PES with 90 kHz 33-bit PTS/DTS, H.264/AAC PIDs, and CC tracking).
+
+import rtsp
+import std.strings
+
+/// Standard MPEG-TS packet length in bytes.
+pub const TS_PACKET_SIZE: I64 = 188
+
+/// Standard MPEG-TS sync byte (`0x47`, `'G'`).
+pub const TS_SYNC_BYTE: U8 = 0x47u8
+
+/// Standard MPEG-TS PID assignments.
+pub const TS_PID_PAT: U16 = 0x0000u16
+pub const TS_PID_PMT: U16 = 0x1000u16
+pub const TS_PID_H264_VIDEO: U16 = 0x0100u16
+pub const TS_PID_AAC_AUDIO: U16 = 0x0101u16
+
+/// ISO/IEC 13818-1 PMT stream types.
+pub const TS_STREAM_TYPE_H264: U8 = 0x1Bu8
+pub const TS_STREAM_TYPE_AAC: U8 = 0x0Fu8
+
+/// Maximum bytes allowed for a single muxed HLS `.ts` segment (8 MiB).
+pub const MAX_TS_SEGMENT_BYTES: I64 = 8_388_608
+
+/// Computes standard ISO/IEC 13818-1 Annex A CRC-32/MPEG-2 (`poly=0x04C11DB7`, init=`0xFFFFFFFF`).
+pub fun Crc32Mpeg2(data: Slice[U8]) -> U32 {
+	var crc: U32 = 0xFFFFFFFFu32
+	var i: I64 = 0
+	for i < data.Len() {
+		crc ^= (data[i] as U32) << 24u32
+		var b: I64 = 0
+		for b < 8 {
+			if (crc & 0x80000000u32) != 0u32 {
+				crc = (crc << 1u32) ^ 0x04C11DB7u32
+			} else {
+				crc = crc << 1u32
+			}
+			b += 1
+		}
+		i += 1
+	}
+	crc
+}
+
+/// Strictly validates an HLS segment filename against `^seg_[0-9]{1,12}\.ts$`,
+/// blocking path traversal (`..`, `/`, `\`, `%`, NUL) and returning the parsed sequence number.
+pub fun ValidateTsSegmentFileName(fileName: String) -> ?I64 {
+	let bs = fileName.Bytes()
+	// Minimum: "seg_0.ts" (8 bytes), maximum: "seg_" + 12 digits + ".ts" (19 bytes)
+	if bs.Len() < 8 || bs.Len() > 19 {
+		return .None
+	}
+	if !fileName.StartsWith("seg_") || !fileName.EndsWith(".ts") {
+		return .None
+	}
+	let numStr = String.FromBytes(bs[4..bs.Len() - 3])
+	match ParseU64Dec(numStr) {
+		.Some(v) => if v <= 999_999_999_999u64 {
+			.Some(v as I64)
+		} else {
+			.None
+		}
+		.None => .None
+	}
+}
+
+/// Encodes a 33-bit 90 kHz timestamp into 5 ISO/IEC 13818-1 PES PTS/DTS bytes with `prefixBits` (`0x20`/`0x30`/`0x10`).
+fun AppendPesTimestamp(dst: List[U8], prefixBits: U8, ts90k: U64) {
+	let t = ts90k & 0x1FFFFFFFFu64
+	let b0 = prefixBits | (((t >> 29u64) & 0x0Eu64) as U8) | 0x01u8
+	let b1 = ((t >> 22u64) & 0xFFu64) as U8
+	let b2 = (((t >> 14u64) & 0xFEu64) as U8) | 0x01u8
+	let b3 = ((t >> 7u64) & 0xFFu64) as U8
+	let b4 = (((t << 1u64) & 0xFEu64) as U8) | 0x01u8
+	dst.Push(b0)
+	dst.Push(b1)
+	dst.Push(b2)
+	dst.Push(b3)
+	dst.Push(b4)
+}
+
+/// Stateful 188-byte MPEG-TS muxer maintaining per-PID 4-bit Continuity Counters (CC).
+pub struct MpegTsMuxer {
+	pub ccPat: U8
+	pub ccPmt: U8
+	pub ccVideo: U8
+	pub ccAudio: U8
+}
+
+def MpegTsMuxer {
+	pub fun New() -> MpegTsMuxer {
+		MpegTsMuxer{
+			ccPat: 0u8
+			ccPmt: 0u8
+			ccVideo: 0u8
+			ccAudio: 0u8
+		}
+	}
+
+	/// Emits a 188-byte PAT packet (`PID=0x0000`) mapping program 1 -> `TS_PID_PMT (0x1000)`.
+	pub fun WritePat(var self, out: List[U8]) {
+		let startLen = out.Len()
+		let cc = self.ccPat & 0x0Fu8
+		self.ccPat = self.ccPat + 1u8 & 0x0Fu8
+
+		out.Push(TS_SYNC_BYTE)
+		out.Push(0x40u8) // PUSI=1, PID hi=0
+		out.Push(0x00u8) // PID lo=0
+		out.Push(0x10u8 | cc) // payload only, CC
+		out.Push(0x00u8) // pointer_field = 0
+
+		let secStart = out.Len()
+		out.Push(0x00u8) // table_id = 0x00 (PAT)
+		out.Push(0xB0u8) // section_syntax_indicator=1, reserved=11, length hi=0
+		out.Push(0x0Du8) // section_length = 13 (5 header + 4 program + 4 CRC)
+		out.Push(0x00u8) // transport_stream_id hi
+		out.Push(0x01u8) // transport_stream_id lo
+		out.Push(0xC1u8) // reserved=11, version=0, current_next=1
+		out.Push(0x00u8) // section_number
+		out.Push(0x00u8) // last_section_number
+		// Program 1 -> PMT PID 0x1000
+		out.Push(0x00u8)
+		out.Push(0x01u8)
+		out.Push(0xE0u8 | (((TS_PID_PMT >> 8u16) & 0x1Fu16) as U8))
+		out.Push((TS_PID_PMT & 0xFFu16) as U8)
+
+		let crc = Crc32Mpeg2(out.AsSlice()[secStart..out.Len()])
+		out.Push(((crc >> 24u32) & 0xFFu32) as U8)
+		out.Push(((crc >> 16u32) & 0xFFu32) as U8)
+		out.Push(((crc >> 8u32) & 0xFFu32) as U8)
+		out.Push((crc & 0xFFu32) as U8)
+
+		for out.Len() - startLen < TS_PACKET_SIZE {
+			out.Push(0xFFu8)
+		}
+	}
+
+	/// Emits a 188-byte PMT packet (`PID=0x1000`) declaring H.264 video (`0x0100`) and AAC audio (`0x0101`).
+	pub fun WritePmt(var self, out: List[U8]) {
+		let startLen = out.Len()
+		let cc = self.ccPmt & 0x0Fu8
+		self.ccPmt = self.ccPmt + 1u8 & 0x0Fu8
+
+		out.Push(TS_SYNC_BYTE)
+		out.Push(0x40u8 | (((TS_PID_PMT >> 8u16) & 0x1Fu16) as U8))
+		out.Push((TS_PID_PMT & 0xFFu16) as U8)
+		out.Push(0x10u8 | cc)
+		out.Push(0x00u8) // pointer_field = 0
+
+		let secStart = out.Len()
+		out.Push(0x02u8) // table_id = 0x02 (PMT)
+		out.Push(0xB0u8)
+		out.Push(0x17u8) // section_length = 23 (9 header + 5 video + 5 audio + 4 CRC)
+		out.Push(0x00u8) // program_number hi
+		out.Push(0x01u8) // program_number lo
+		out.Push(0xC1u8) // version=0, current_next=1
+		out.Push(0x00u8) // section_number
+		out.Push(0x00u8) // last_section_number
+		// PCR_PID = TS_PID_H264_VIDEO (0x0100)
+		out.Push(0xE0u8 | (((TS_PID_H264_VIDEO >> 8u16) & 0x1Fu16) as U8))
+		out.Push((TS_PID_H264_VIDEO & 0xFFu16) as U8)
+		// program_info_length = 0
+		out.Push(0xF0u8)
+		out.Push(0x00u8)
+		// Elementary stream 1: H.264 video (0x1B) on PID 0x0100
+		out.Push(TS_STREAM_TYPE_H264)
+		out.Push(0xE0u8 | (((TS_PID_H264_VIDEO >> 8u16) & 0x1Fu16) as U8))
+		out.Push((TS_PID_H264_VIDEO & 0xFFu16) as U8)
+		out.Push(0xF0u8)
+		out.Push(0x00u8)
+		// Elementary stream 2: AAC audio (0x0F) on PID 0x0101
+		out.Push(TS_STREAM_TYPE_AAC)
+		out.Push(0xE0u8 | (((TS_PID_AAC_AUDIO >> 8u16) & 0x1Fu16) as U8))
+		out.Push((TS_PID_AAC_AUDIO & 0xFFu16) as U8)
+		out.Push(0xF0u8)
+		out.Push(0x00u8)
+
+		let crc = Crc32Mpeg2(out.AsSlice()[secStart..out.Len()])
+		out.Push(((crc >> 24u32) & 0xFFu32) as U8)
+		out.Push(((crc >> 16u32) & 0xFFu32) as U8)
+		out.Push(((crc >> 8u32) & 0xFFu32) as U8)
+		out.Push((crc & 0xFFu32) as U8)
+
+		for out.Len() - startLen < TS_PACKET_SIZE {
+			out.Push(0xFFu8)
+		}
+	}
+
+	/// Packetizes a PES buffer onto `pid` across exact 188-byte TS packets (with optional PCR on first packet).
+	fun WritePesPackets(
+		var self,
+		pid: U16,
+		isVideo: Bool,
+		pes: Slice[U8],
+		includePcr: Bool,
+		pcr90k: U64,
+		out: List[U8],
+	) {
+		var off: I64 = 0
+		let total = pes.Len()
+		var first = true
+		for off < total {
+			let cc = if isVideo {
+				let c = self.ccVideo & 0x0Fu8
+				self.ccVideo = self.ccVideo + 1u8 & 0x0Fu8
+				c
+			} else {
+				let c = self.ccAudio & 0x0Fu8
+				self.ccAudio = self.ccAudio + 1u8 & 0x0Fu8
+				c
+			}
+			let rem = total - off
+			let wantPcr = first && includePcr
+			// Header is 4 bytes. Remaining 184 bytes hold optional adaptation field + payload.
+			var afLen: I64 = 0
+			var payloadCap: I64 = 184
+			if wantPcr {
+				// adaptation_field_length(1) + flags(1) + PCR(6) = 8 bytes total (afLen = 7)
+				afLen = 7
+				payloadCap = 184 - 8
+			}
+			if rem < payloadCap {
+				let padNeeded = payloadCap - rem
+				if wantPcr {
+					afLen += padNeeded
+				} else {
+					afLen = padNeeded - 1
+				}
+				payloadCap = rem
+			}
+			let hasAf = wantPcr || rem < 184
+			let afc: U8 = if hasAf { 0x30u8 } else { 0x10u8 }
+			let pusi: U8 = if first { 0x40u8 } else { 0x00u8 }
+
+			out.Push(TS_SYNC_BYTE)
+			out.Push(pusi | (((pid >> 8u16) & 0x1Fu16) as U8))
+			out.Push((pid & 0xFFu16) as U8)
+			out.Push(afc | cc)
+
+			if hasAf {
+				out.Push(afLen as U8)
+				if afLen > 0 {
+					var afWritten: I64 = 0
+					if wantPcr {
+						// flags: random_access_indicator (0x40) | PCR_flag (0x10)
+						out.Push(0x50u8)
+						let base = pcr90k & 0x1FFFFFFFFu64
+						out.Push(((base >> 25u64) & 0xFFu64) as U8)
+						out.Push(((base >> 17u64) & 0xFFu64) as U8)
+						out.Push(((base >> 9u64) & 0xFFu64) as U8)
+						out.Push(((base >> 1u64) & 0xFFu64) as U8)
+						out.Push((((base & 0x01u64) << 7u64) | 0x7Eu64) as U8)
+						out.Push(0x00u8)
+						afWritten = 7
+					} else {
+						out.Push(0x00u8) // adaptation flags = 0
+						afWritten = 1
+					}
+					for afWritten < afLen {
+						out.Push(0xFFu8)
+						afWritten += 1
+					}
+				}
+			}
+
+			out.AppendSlice(pes[off..off + payloadCap])
+			off += payloadCap
+			first = false
+		}
+	}
+
+	/// Wraps an H.264 Annex-B access unit in a PES packet (`0xE0`, 90 kHz PTS/DTS) and emits 188-byte TS packets.
+	pub fun WriteVideoAccessUnit(
+		var self,
+		pts90k: U64,
+		dts90k: U64,
+		isKeyFrame: Bool,
+		annexB: Slice[U8],
+		out: List[U8],
+	) -> Unit ! HubError {
+		if annexB.Len() == 0 {
+			return .Ok(.())
+		}
+		if out.Len() > MAX_TS_SEGMENT_BYTES - annexB.Len() - 1024 {
+			return .Err(NewHubError(.LimitExceeded, "iot-media-hub: MPEG-TS segment exceeds 8 MiB limit"))
+		}
+		let pes = List[U8].WithCapacity(19 + annexB.Len())
+		pes.Push(0x00u8)
+		pes.Push(0x00u8)
+		pes.Push(0x01u8)
+		pes.Push(0xE0u8) // video stream_id
+		// PES_packet_length = 0 (unbounded video PES per ISO 13818-1 §2.4.3.7)
+		pes.Push(0x00u8)
+		pes.Push(0x00u8)
+		pes.Push(0x80u8) // '10' marker
+		pes.Push(0xC0u8) // PTS_DTS_flags = 11 (both PTS and DTS present)
+		pes.Push(10u8) // PES_header_data_length = 10
+		AppendPesTimestamp(pes, 0x30u8, pts90k)
+		AppendPesTimestamp(pes, 0x10u8, dts90k)
+		pes.AppendSlice(annexB)
+
+		self.WritePesPackets(TS_PID_H264_VIDEO, true, pes.AsSlice(), isKeyFrame, dts90k, out)
+		.Ok(.())
+	}
+
+	/// Wraps an AAC ADTS frame in a PES packet (`0xC0`, 90 kHz PTS) and emits 188-byte TS packets.
+	pub fun WriteAudioAdts(var self, pts90k: U64, adts: Slice[U8], out: List[U8]) -> Unit ! HubError {
+		if adts.Len() == 0 {
+			return .Ok(.())
+		}
+		let pesPayloadLen = 8 + adts.Len()
+		if pesPayloadLen > 65535 {
+			return .Err(NewHubError(.InvalidPacket, "iot-media-hub: AAC PES payload exceeds 64 KiB"))
+		}
+		let pes = List[U8].WithCapacity(6 + pesPayloadLen)
+		pes.Push(0x00u8)
+		pes.Push(0x00u8)
+		pes.Push(0x01u8)
+		pes.Push(0xC0u8) // audio stream_id
+		pes.Push(((pesPayloadLen >> 8) & 0xFF) as U8)
+		pes.Push((pesPayloadLen & 0xFF) as U8)
+		pes.Push(0x80u8)
+		pes.Push(0x80u8) // PTS only
+		pes.Push(5u8)
+		AppendPesTimestamp(pes, 0x20u8, pts90k)
+		pes.AppendSlice(adts)
+
+		self.WritePesPackets(TS_PID_AAC_AUDIO, false, pes.AsSlice(), false, 0u64, out)
+		.Ok(.())
+	}
+}
+
+/// Helper appending an Annex-B 4-byte start code `00 00 00 01` + NALU bytes.
+fun AppendAnnexBNalu(dst: List[U8], nalu: Slice[U8]) {
+	if nalu.Len() == 0 {
+		return
+	}
+	dst.Push(0x00u8)
+	dst.Push(0x00u8)
+	dst.Push(0x00u8)
+	dst.Push(0x01u8)
+	dst.AppendSlice(nalu)
+}
+
+/// Muxes SPS/PPS + GOP H.264 frames into a complete self-contained playable MPEG-TS `.ts` segment
+/// (PAT + PMT + 90 kHz PTS/DTS video PES packets, exact multiple of 188 bytes).
+pub fun MuxGopToMpegTsSegment(sps: Slice[U8], pps: Slice[U8], frames: Slice[rtsp.GopFrame]) -> List[U8] ! HubError {
+	var mux = MpegTsMuxer.New()
+	let out = List[U8].WithCapacity(TS_PACKET_SIZE * (4 + frames.Len() * 2))
+	mux.WritePat(out)
+	mux.WritePmt(out)
+
+	let auBuf = List[U8].WithCapacity(4096)
+	var i: I64 = 0
+	for i < frames.Len() {
+		let f = frames[i]
+		auBuf.Clear()
+		// Emit AUD (0x09 0xF0) + SPS/PPS before every keyframe for Apple HLS / VLC / FFmpeg instant decode.
+		if f.isKeyFrame {
+			let aud: Array[U8, 2] = [0x09u8, 0xF0u8]
+			AppendAnnexBNalu(auBuf, aud.AsSlice())
+			if sps.Len() > 0 {
+				AppendAnnexBNalu(auBuf, sps)
+			}
+			if pps.Len() > 0 {
+				AppendAnnexBNalu(auBuf, pps)
+			}
+		}
+		AppendAnnexBNalu(auBuf, f.data.AsSlice())
+		let pts90k = f.timestamp as U64 * 90u64
+		try mux.WriteVideoAccessUnit(pts90k, pts90k, f.isKeyFrame, auBuf.AsSlice(), out)
+		i += 1
+	}
+	.Ok(out)
+}

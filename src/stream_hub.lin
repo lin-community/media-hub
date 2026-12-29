@@ -181,12 +181,13 @@ pub struct LlHlsPart {
 	pub byteLen: I64
 }
 
-/// LL-HLS media segment (`MAX_HLS_SEGMENTS = 12` sliding window).
+/// LL-HLS media segment (`MAX_HLS_SEGMENTS = 12` sliding window) carrying real muxed 188B MPEG-TS bytes.
 pub struct LlHlsSegment {
 	pub seq: I64
 	pub durationMs: I64
 	pub parts: List[LlHlsPart]
 	pub byteLen: I64
+	pub tsBytes: List[U8] = []
 }
 
 /// Live channel backed by `rtsp.GopCache` for instant playback and HTTP-FLV / LL-HLS / MJPEG fanout.
@@ -286,6 +287,17 @@ def LiveStream {
 			self.hasPts = true
 		}
 
+		let isKey = nalType == rtsp.H264_NALU_IDR
+
+		// Capture completed GOP into a playable 188-byte MPEG-TS segment BEFORE `gop.PushNalu`
+		// starts a new GOP on the incoming keyframe.
+		var completedTs: List[U8] = []
+		if isKey && self.currentParts.Len() > 0 && self.gop.Frames().Len() > 0 {
+			if let .Ok(ts) = MuxGopToMpegTsSegment(self.gop.Sps(), self.gop.Pps(), self.gop.Frames()) {
+				completedTs = ts
+			}
+		}
+
 		_ = match self.gop.PushNalu(effPts, nalu) {
 			.Ok(v) => v
 			.Err(e) => return .Err(NewHubError(.InvalidPacket, e.message))
@@ -294,11 +306,10 @@ def LiveStream {
 			return .Ok(.())
 		}
 
-		let isKey = nalType == rtsp.H264_NALU_IDR
 		self.totalFrames += 1
 		self.totalBytes += nalu.Len()
 
-		// Roll LL-HLS part/segment window in O(1) ring buffer (zero List reallocation per keyframe)
+		// Roll LL-HLS/MPEG-TS segment window in O(1) bounded ring buffer (auto-evicts oldest `.ts` bytes)
 		if isKey && self.currentParts.Len() > 0 {
 			let segDur = if self.currentSegDurationMs > 0 {
 				self.currentSegDurationMs
@@ -309,7 +320,12 @@ def LiveStream {
 				seq: self.nextHlsSeq
 				durationMs: segDur
 				parts: self.currentParts
-				byteLen: self.currentSegBytes
+				byteLen: if completedTs.Len() > 0 {
+					completedTs.Len()
+				} else {
+					self.currentSegBytes
+				}
+				tsBytes: completedTs
 			}
 			if self.hlsSegments.Len() < MAX_HLS_SEGMENTS {
 				self.hlsSegments.Push(seg)
@@ -585,6 +601,78 @@ def LiveStream {
 			ci += 1
 		}
 		sb.Build()
+	}
+
+	/// Renders a standard playable HLS MPEG-TS playlist (`#EXTM3U`, `#EXT-X-VERSION:3`, `.ts` segments)
+	/// hosted at `/live/<id>/index.m3u8`.
+	pub fun RenderHlsTsPlaylist(self) -> String {
+		let sb = StringBuilder.WithCapacity(512)
+		let segCount = self.hlsSegments.Len()
+		let firstIdx = if segCount == MAX_HLS_SEGMENTS {
+			self.hlsRingHead
+		} else {
+			0
+		}
+		let mediaSeq = if segCount > 0 {
+			self.hlsSegments[firstIdx].seq
+		} else {
+			self.nextHlsSeq
+		}
+		sb.Append("""
+			#EXTM3U
+			#EXT-X-VERSION:3
+			#EXT-X-TARGETDURATION:2
+			#EXT-X-MEDIA-SEQUENCE:
+			""")
+		sb.AppendI64(mediaSeq)
+		sb.Append("\n")
+		var k: I64 = 0
+		for k < segCount {
+			let idx = if segCount == MAX_HLS_SEGMENTS {
+				let r = self.hlsRingHead + k
+				if r >= MAX_HLS_SEGMENTS {
+					r - MAX_HLS_SEGMENTS
+				} else {
+					r
+				}
+			} else {
+				k
+			}
+			let seg = self.hlsSegments[idx]
+			sb.Append("#EXTINF:1.000,\n")
+			sb.Append(self.hlsSegPrefix)
+			sb.AppendI64(seg.seq)
+			sb.Append(".ts\n")
+			k += 1
+		}
+		if self.gop.Frames().Len() > 0 {
+			sb.Append("#EXTINF:1.000,\n")
+			sb.Append(self.hlsSegPrefix)
+			sb.AppendI64(self.nextHlsSeq)
+			sb.Append(".ts\n")
+		}
+		sb.Build()
+	}
+
+	/// Returns playable 188-byte MPEG-TS segment bytes for `seq` (from the bounded sliding window
+	/// or freshly muxed from the active live GOP when `seq == self.nextHlsSeq`).
+	pub fun GetTsSegment(self, seq: I64) -> ?List[U8] {
+		var i: I64 = 0
+		for i < self.hlsSegments.Len() {
+			let seg = self.hlsSegments[i]
+			if seg.seq == seq && seg.tsBytes.Len() > 0 {
+				let copy = List[U8].WithCapacity(seg.tsBytes.Len())
+				copy.AppendSlice(seg.tsBytes.AsSlice())
+				return .Some(copy)
+			}
+			i += 1
+		}
+		if seq == self.nextHlsSeq && self.gop.Frames().Len() > 0 {
+			if let .Ok(ts) = MuxGopToMpegTsSegment(self.gop.Sps(), self.gop.Pps(), self.gop.Frames()) {
+				return .Some(ts)
+			}
+		}
+		.None
 	}
 
 	/// Builds a `multipart/x-mixed-replace` MJPEG boundary frame chunk.

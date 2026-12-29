@@ -1,0 +1,446 @@
+//! Real UDP RTP/RTCP media plane:
+//! - RFC 3550 RTP sequence wraparound, SSRC tracking, reorder window, packet loss & jitter estimation
+//! - RFC 6184 H.264 single-NALU + FU-A reassembly with hard frame-bomb bounds
+//! - RFC 3550 RTCP SR parsing & RTCP RR generation + live UDP socket receiver (`UdpRtpMediaReceiver`)
+
+import core.atomic
+import rtsp
+import std.net
+import std.sync
+import std.time
+
+/// Hard maximum UDP RTP datagram size accepted (16 KiB).
+pub const MAX_UDP_RTP_PACKET_BYTES: I64 = 16384
+
+/// Bounded reorder/duplicate sequence distance window.
+pub const MAX_RTP_REORDER_WINDOW: I64 = 64
+
+/// Live RFC 3550 RTP/RTCP session telemetry snapshot.
+pub struct RtpSessionStats {
+	pub ssrc: U32
+	pub packetsReceived: I64
+	pub packetsLost: I64
+	pub packetsOutOfOrder: I64
+	pub packetsDuplicate: I64
+	pub bytesReceived: I64
+	pub framesReassembled: I64
+	pub extendedMaxSeq: U32
+	pub jitterTicks: U32
+	pub lossFraction: U8
+	pub lastSrNtpMiddle32: U32
+	pub rtcpSrReceived: I64
+	pub rtcpRrSent: I64
+}
+
+/// Pure RFC 3550 RTP receiver statistics + RFC 6184 H.264 FU-A reassembler (target-independent).
+pub struct RtpReceiverSession {
+	pub pinnedSsrc: U32
+	pub hasSsrc: Bool
+	pub baseSeq: U16
+	pub maxSeq: U16
+	pub cycles: U32
+	pub packetsReceived: I64
+	pub packetsOutOfOrder: I64
+	pub packetsDuplicate: I64
+	pub bytesReceived: I64
+	pub framesReassembled: I64
+	pub lastTransit: I64
+	pub hasTransit: Bool
+	pub jitterQ4: I64
+	pub lastSrNtpMiddle32: U32
+	pub rtcpSrReceived: I64
+	pub rtcpRrSent: I64
+	seenWindow: Array[U64, 1] // 64-bit recent-seq bitmap relative to maxSeq
+	fuBuf: List[U8]
+	fuActive: Bool
+	fuTimestamp: U32
+}
+
+def RtpReceiverSession {
+	pub fun New(expectedSsrc: U32) -> RtpReceiverSession {
+		RtpReceiverSession{
+			pinnedSsrc: expectedSsrc
+			hasSsrc: expectedSsrc != 0u32
+			baseSeq: 0u16
+			maxSeq: 0u16
+			cycles: 0u32
+			packetsReceived: 0
+			packetsOutOfOrder: 0
+			packetsDuplicate: 0
+			bytesReceived: 0
+			framesReassembled: 0
+			lastTransit: 0
+			hasTransit: false
+			jitterQ4: 0
+			lastSrNtpMiddle32: 0u32
+			rtcpSrReceived: 0
+			rtcpRrSent: 0
+			seenWindow: Array.Zero()
+			fuBuf: List[U8].WithCapacity(2048)
+			fuActive: false
+			fuTimestamp: 0u32
+		}
+	}
+
+	/// Ingests one raw UDP RTP datagram (validating SSRC, 16-bit seq wraparound, reorder window,
+	/// jitter, and H.264 single-NALU / FU-A reassembly). Returns `.Some((ptsMs, nalu))` when a
+	/// complete H.264 NALU is ready for `StreamRegistry`.
+	pub fun IngestRtpDatagram(var self, datagram: Slice[U8], arrival90k: I64) -> ?struct(U32, List[U8]) ! HubError {
+		if datagram.Len() > MAX_UDP_RTP_PACKET_BYTES {
+			return .Err(NewHubError(.LimitExceeded, "iot-media-hub: RTP datagram exceeds 16 KiB"))
+		}
+		let hdr = match rtsp.ParseRtpPacket(datagram) {
+			.Ok(h) => h
+			.Err(e) => return .Err(NewHubError(.InvalidPacket, e.message))
+		}
+		let payload = match hdr.PayloadSlice(datagram) {
+			.Ok(p) => p
+			.Err(e) => return .Err(NewHubError(.InvalidPacket, e.message))
+		}
+		if self.hasSsrc && hdr.ssrc != self.pinnedSsrc {
+			return .Err(NewHubError(.InvalidPacket, "iot-media-hub: unexpected RTP SSRC"))
+		}
+		if !self.hasSsrc {
+			self.pinnedSsrc = hdr.ssrc
+			self.hasSsrc = true
+		}
+
+		// Track sequence numbers with 16-bit wraparound & 64-packet reorder/dup bitmap.
+		let seq = hdr.sequenceNumber
+		if self.packetsReceived == 0 {
+			self.baseSeq = seq
+			self.maxSeq = seq
+			self.cycles = 0u32
+			self.seenWindow[0] = 1u64
+		} else {
+			let udelta = (seq - self.maxSeq) as U16
+			if udelta == 0u16 {
+				self.packetsDuplicate += 1
+				return .Ok(.None)
+			}
+			if udelta < 32768u16 {
+				// In-order or forward jump (check 16-bit wraparound)
+				if seq < self.maxSeq {
+					self.cycles += 0x10000u32
+				}
+				self.maxSeq = seq
+				if udelta as I64 >= 64 {
+					self.seenWindow[0] = 1u64
+				} else {
+					self.seenWindow[0] = (self.seenWindow[0] << (udelta as U64)) | 1u64
+				}
+			} else {
+				// Older packet: compute backward distance
+				let back = (self.maxSeq - seq) as I64
+				if back >= MAX_RTP_REORDER_WINDOW {
+					self.packetsOutOfOrder += 1
+					return .Ok(.None)
+				}
+				let bit = 1u64 << (back as U64)
+				if (self.seenWindow[0] & bit) != 0u64 {
+					self.packetsDuplicate += 1
+					return .Ok(.None)
+				}
+				self.seenWindow[0] |= bit
+				self.packetsOutOfOrder += 1
+			}
+		}
+
+		self.packetsReceived += 1
+		self.bytesReceived += payload.Len()
+
+		// RFC 3550 §A.8 interarrival jitter estimation in Q4 fixed-point ticks.
+		let transit = arrival90k - hdr.timestamp as I64
+		if self.hasTransit {
+			var d = transit - self.lastTransit
+			if d < 0 {
+				d = -d
+			}
+			self.jitterQ4 += d - ((self.jitterQ4 + 8) >> 4)
+			if self.jitterQ4 < 0 {
+				self.jitterQ4 = 0
+			}
+		}
+		self.lastTransit = transit
+		self.hasTransit = true
+
+		if payload.Len() == 0 {
+			return .Ok(.None)
+		}
+
+		let ptsMs = (hdr.timestamp / 90u32) as U32
+		let nalType = payload[0] & 0x1Fu8
+
+		// Case A: Single NALU packet (1..23)
+		if nalType >= 1u8 && nalType <= 23u8 {
+			if payload.Len() > rtsp.MAX_NALU_BYTES {
+				return .Err(NewHubError(.LimitExceeded, "iot-media-hub: RTP NALU exceeds MAX_NALU_BYTES"))
+			}
+			self.fuActive = false
+			self.fuBuf.Clear()
+			let out = List[U8].WithCapacity(payload.Len())
+			out.AppendSlice(payload)
+			self.framesReassembled += 1
+			return .Ok(.Some(.(ptsMs, out)))
+		}
+
+		// Case B: RFC 6184 FU-A fragmented NALU (type 28)
+		if nalType == rtsp.H264_NALU_FU_A {
+			if payload.Len() < 2 {
+				return .Err(NewHubError(.InvalidPacket, "iot-media-hub: truncated H.264 FU-A packet"))
+			}
+			let fuInd = payload[0]
+			let fuHdr = payload[1]
+			let isStart = (fuHdr & 0x80u8) != 0u8
+			let isEnd = (fuHdr & 0x40u8) != 0u8
+			let origNalHdr = (fuInd & 0xE0u8) | (fuHdr & 0x1Fu8)
+			let frag = payload[2..payload.Len()]
+			if isStart {
+				self.fuBuf.Clear()
+				self.fuBuf.Push(origNalHdr)
+				if frag.Len() > rtsp.MAX_NALU_BYTES - 1 {
+					self.fuActive = false
+					self.fuBuf.Clear()
+					return .Err(NewHubError(.LimitExceeded, "iot-media-hub: FU-A start exceeds MAX_NALU_BYTES"))
+				}
+				self.fuBuf.AppendSlice(frag)
+				self.fuActive = true
+				self.fuTimestamp = hdr.timestamp
+			} else if self.fuActive && hdr.timestamp == self.fuTimestamp {
+				if rtsp.MAX_NALU_BYTES - self.fuBuf.Len() < frag.Len() {
+					self.fuActive = false
+					self.fuBuf.Clear()
+					return .Err(NewHubError(.LimitExceeded, "iot-media-hub: FU-A reassembly exceeds MAX_NALU_BYTES"))
+				}
+				self.fuBuf.AppendSlice(frag)
+			} else {
+				return .Ok(.None)
+			}
+			if isEnd && self.fuActive {
+				let done = List[U8].WithCapacity(self.fuBuf.Len())
+				done.AppendSlice(self.fuBuf.AsSlice())
+				self.fuBuf.Clear()
+				self.fuActive = false
+				self.framesReassembled += 1
+				return .Ok(.Some(.(ptsMs, done)))
+			}
+		}
+		.Ok(.None)
+	}
+
+	/// Parses an inbound RFC 3550 RTCP Sender Report (`PT=200`) and captures its middle-32 NTP timestamp (`LSR`).
+	pub fun IngestRtcpSr(var self, datagram: Slice[U8]) -> rtsp.RtcpSr ! HubError {
+		let sr = match rtsp.ParseRtcpSr(datagram) {
+			.Ok(s) => s
+			.Err(e) => return .Err(NewHubError(.InvalidPacket, e.message))
+		}
+		self.lastSrNtpMiddle32 = ((sr.ntpSec & 0xFFFFu32) << 16u32) | ((sr.ntpFrac >> 16u32) & 0xFFFFu32)
+		self.rtcpSrReceived += 1
+		.Ok(sr)
+	}
+
+	/// Computes current RFC 3550 loss/jitter metrics and returns a `RtpSessionStats` snapshot.
+	pub fun Stats(self) -> RtpSessionStats {
+		let extMax = self.cycles | (self.maxSeq as U32)
+		let expected: I64 = if self.packetsReceived == 0 {
+			0
+		} else {
+			(extMax - self.baseSeq as U32) as I64 + 1
+		}
+		let lost = if expected > self.packetsReceived {
+			expected - self.packetsReceived
+		} else {
+			0
+		}
+		let frac: U8 = if expected > 0 && lost > 0 {
+			let scaled = lost * 256 / expected
+			if scaled > 255 { 255u8 } else { scaled as U8 }
+		} else {
+			0u8
+		}
+		RtpSessionStats{
+			ssrc: self.pinnedSsrc
+			packetsReceived: self.packetsReceived
+			packetsLost: lost
+			packetsOutOfOrder: self.packetsOutOfOrder
+			packetsDuplicate: self.packetsDuplicate
+			bytesReceived: self.bytesReceived
+			framesReassembled: self.framesReassembled
+			extendedMaxSeq: extMax
+			jitterTicks: (self.jitterQ4 >> 4) as U32
+			lossFraction: frac
+			lastSrNtpMiddle32: self.lastSrNtpMiddle32
+			rtcpSrReceived: self.rtcpSrReceived
+			rtcpRrSent: self.rtcpRrSent
+		}
+	}
+
+	/// Builds an RFC 3550 RTCP Receiver Report (`PT=201`) summarizing packet loss & jitter.
+	pub fun BuildReceiverReport(var self, receiverSsrc: U32) -> rtsp.RtcpRr {
+		let st = self.Stats()
+		self.rtcpRrSent += 1
+		let block = rtsp.RtcpReportBlock{
+			ssrc: st.ssrc
+			fractionLost: st.lossFraction
+			cumulativeLost: st.packetsLost as I32
+			highestSeq: st.extendedMaxSeq
+			jitter: st.jitterTicks
+			lsr: st.lastSrNtpMiddle32
+			dlsr: 0u32
+		}
+		rtsp.RtcpRr{ senderSsrc: receiverSsrc; blocks: [block] }
+	}
+}
+
+/// Real concurrent UDP RTP + RTCP media plane receiver bound on `std.net.UdpSocket`.
+/// Ingests UDP RTP packets into `HubState.registry` and responds to UDP RTCP SR with RTCP RR!
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub struct UdpRtpMediaReceiver {
+	pub rtpAddr: String
+	pub rtcpAddr: String
+	pub streamId: String
+	rtpSock: net.UdpSocket
+	rtcpSock: net.UdpSocket
+	stopped: ^atomic.Bool
+	session: ^sync.RwLock[RtpReceiverSession]
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+def UdpRtpMediaReceiver {
+	/// Binds real UDP sockets for RTP and RTCP media plane (supports `:0` ephemeral ports).
+	pub fun Start(
+		rtpListenAddr: String,
+		rtcpListenAddr: String,
+		streamId: String,
+		expectedSsrc: U32,
+		hubState: ?^sync.RwLock[HubState],
+	) -> UdpRtpMediaReceiver ! HubError {
+		try ValidateStreamId(streamId)
+		let rtpSa = match net.SocketAddr.Parse(rtpListenAddr) {
+			.Some(a) => a
+			.None => return .Err(NewHubError(.InvalidConfig, "invalid RTP UDP listen addr"))
+		}
+		let rtcpSa = match net.SocketAddr.Parse(rtcpListenAddr) {
+			.Some(a) => a
+			.None => return .Err(NewHubError(.InvalidConfig, "invalid RTCP UDP listen addr"))
+		}
+		var rtpSock = match net.UdpSocket.Bind(rtpSa) {
+			.Ok(s) => s
+			.Err(e) => return .Err(NewHubError(.ServerError, "RTP UDP bind failed: " + e.ToString()))
+		}
+		var rtcpSock = match net.UdpSocket.Bind(rtcpSa) {
+			.Ok(s) => s
+			.Err(e) => {
+				rtpSock.Close()
+				return .Err(NewHubError(.ServerError, "RTCP UDP bind failed: " + e.ToString()))
+			}
+		}
+		rtpSock.SetReadTimeout(time.Duration.FromMillis(100))
+		rtcpSock.SetReadTimeout(time.Duration.FromMillis(100))
+
+		let rtpAddr = match rtpSock.LocalAddr() {
+			.Ok(a) => a.ToString()
+			.Err(_) => rtpListenAddr
+		}
+		let rtcpAddr = match rtcpSock.LocalAddr() {
+			.Ok(a) => a.ToString()
+			.Err(_) => rtcpListenAddr
+		}
+		let stopped = box atomic.Bool.New(false)
+		let session = box sync.RwLock[RtpReceiverSession].New(RtpReceiverSession.New(expectedSsrc))
+
+		let rx = UdpRtpMediaReceiver{
+			rtpAddr: rtpAddr
+			rtcpAddr: rtcpAddr
+			streamId: streamId
+			rtpSock: rtpSock
+			rtcpSock: rtcpSock
+			stopped: stopped
+			session: session
+		}
+
+		// RTP receive coroutine
+		let rSock = rtpSock
+		let rStop = stopped
+		let rSess = session
+		let rSid = streamId
+		let rHub = hubState
+		_ = spawn {
+			var sock = rSock
+			let buf = List[U8].WithCapacity(2048)
+			for !rStop.Load() {
+				buf.Clear()
+				match sock.RecvFrom(buf, MAX_UDP_RTP_PACKET_BYTES) {
+					.Ok(meta) => {
+						if meta.n <= 0 {
+							continue
+						}
+						let now90k = time.NowNanos() / 1_000_000 * 90
+						let maybeFrame = rSess.WithWrite[?struct(U32, List[U8])]((st: ^RtpReceiverSession) => {
+							match (*st).IngestRtpDatagram(buf.AsSlice(), now90k) {
+								.Ok(opt) => opt
+								.Err(_) => .None
+							}
+						})
+						if let .Some(frame) = maybeFrame {
+							if let .Some(hs) = rHub {
+								_ = hs.WithWrite((hst: ^HubState) => {
+									_ = hst.registry.PublishNalu(rSid, frame.0, frame.1.AsSlice())
+									0
+								})
+							}
+						}
+					}
+					.Err(_) => {}
+				}
+			}
+		}
+
+		// RTCP receive & Receiver Report response coroutine
+		let cSock = rtcpSock
+		let cStop = stopped
+		let cSess = session
+		_ = spawn {
+			var sock = cSock
+			let buf = List[U8].WithCapacity(1024)
+			for !cStop.Load() {
+				buf.Clear()
+				match sock.RecvFrom(buf, 4096) {
+					.Ok(meta) => {
+						if meta.n < 4 {
+							continue
+						}
+						let rrOpt = cSess.WithWrite[?List[U8]]((st: ^RtpReceiverSession) => {
+							match (*st).IngestRtcpSr(buf.AsSlice()) {
+								.Ok(_) => {
+									let rr = (*st).BuildReceiverReport(0x10728181u32)
+									match rtsp.BuildRtcpRr(rr) {
+										.Ok(wire) => Option[List[U8]].Some(wire)
+										.Err(_) => Option[List[U8]].None
+									}
+								}
+								.Err(_) => Option[List[U8]].None
+							}
+						})
+						if let .Some(rrWire) = rrOpt {
+							_ = sock.SendTo(rrWire.AsSlice(), meta.from)
+						}
+					}
+					.Err(_) => {}
+				}
+			}
+		}
+
+		.Ok(rx)
+	}
+
+	pub fun Stats(self) -> RtpSessionStats {
+		self.session.WithRead((st: ^RtpReceiverSession) => (*st).Stats())
+	}
+
+	pub fun Stop(var self) {
+		self.stopped.Store(true)
+		self.rtpSock.Close()
+		self.rtcpSock.Close()
+	}
+}

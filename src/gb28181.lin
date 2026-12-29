@@ -1,0 +1,533 @@
+//! GB/T 28181 MPEG-PS (ISO/IEC 13818-1 Program Stream) demuxer and SIP session state machine
+//! (`REGISTER` with Digest `nc` anti-replay, `MESSAGE` Keepalive, `INVITE`/`ACK`/`BYE`) wired
+//! directly into `StreamRegistry`.
+
+import rtsp
+import std.strings
+
+/// Hard limits for untrusted GB/T 28181 MPEG-PS buffers.
+pub const MAX_MPEG_PS_BYTES: I64 = 4_194_304
+pub const MAX_MPEG_PS_PACKETS: I64 = 4096
+
+/// Single elementary frame extracted from an MPEG-PS stream (H.264 NALU or AAC audio payload).
+pub struct DemuxedPsFrame {
+	pub isVideo: Bool
+	pub ptsMs: U32
+	pub data: List[U8]
+}
+
+/// Parses a 5-byte ISO/IEC 13818-1 PES PTS field into a 33-bit 90 kHz timestamp.
+fun ParsePesPts90k(buf: Slice[U8], off: I64) -> U64 {
+	let b0 = buf[off] as U64
+	let b1 = buf[off + 1] as U64
+	let b2 = buf[off + 2] as U64
+	let b3 = buf[off + 3] as U64
+	let b4 = buf[off + 4] as U64
+	(((b0 >> 1u64) & 0x07u64) << 30u64) | (b1 << 22u64) | (((b2 >> 1u64) & 0x7Fu64) << 15u64) |
+		(b3 << 7u64) | ((b4 >> 1u64) & 0x7Fu64)
+}
+
+/// Splits an Annex-B byte stream (`00 00 01` or `00 00 00 01`) into raw H.264 NAL units.
+pub fun SplitAnnexBNalus(data: Slice[U8]) -> List[List[U8]] {
+	let out: List[List[U8]] = []
+	let n = data.Len()
+	var i: I64 = 0
+	var naluStart: I64 = -1
+	for i < n {
+		var scLen: I64 = 0
+		if n - i >= 4 && data[i] == 0u8 && data[i + 1] == 0u8 && data[i + 2] == 0u8 && data[i + 3] == 1u8 {
+			scLen = 4
+		} else if n - i >= 3 && data[i] == 0u8 && data[i + 1] == 0u8 && data[i + 2] == 1u8 {
+			scLen = 3
+		}
+		if scLen > 0 {
+			if naluStart >= 0 && i > naluStart {
+				let nalu = List[U8].WithCapacity(i - naluStart)
+				nalu.AppendSlice(data[naluStart..i])
+				out.Push(nalu)
+			}
+			i += scLen
+			naluStart = i
+		} else {
+			i += 1
+		}
+	}
+	if naluStart >= 0 && n > naluStart {
+		let nalu = List[U8].WithCapacity(n - naluStart)
+		nalu.AppendSlice(data[naluStart..n])
+		out.Push(nalu)
+	}
+	out
+}
+
+/// Strictly demultiplexes a GB/T 28181 MPEG-PS byte stream (Pack `0xBA`, System `0xBB`, PSM `0xBC`,
+/// Video PES `0xE0..0xEF`, Audio PES `0xC0..0xDF`) with overflow-safe bounds checks and extracts
+/// H.264 NAL units / AAC audio frames.
+pub fun DemuxMpegPs(psBuf: Slice[U8]) -> List[DemuxedPsFrame] ! HubError {
+	let n = psBuf.Len()
+	if n > MAX_MPEG_PS_BYTES {
+		return .Err(NewHubError(.LimitExceeded, "iot-media-hub: MPEG-PS payload exceeds 4 MiB"))
+	}
+	let out: List[DemuxedPsFrame] = []
+	var off: I64 = 0
+	var pkts: I64 = 0
+	var lastPtsMs: U32 = 0u32
+
+	for HasBytes(n, off, 4) {
+		// Scan to next MPEG start code `00 00 01 XX`
+		if psBuf[off] != 0x00u8 || psBuf[off + 1] != 0x00u8 || psBuf[off + 2] != 0x01u8 {
+			off += 1
+			continue
+		}
+		pkts += 1
+		if pkts > MAX_MPEG_PS_PACKETS {
+			return .Err(NewHubError(.LimitExceeded, "iot-media-hub: MPEG-PS packet count limit exceeded"))
+		}
+		let code = psBuf[off + 3]
+
+		// 1. Pack Header (`0x000001BA`, minimum 14 bytes + stuffing)
+		if code == 0xBAu8 {
+			if !HasBytes(n, off, 14) {
+				return .Err(NewHubError(.InvalidPacket, "iot-media-hub: truncated MPEG-PS pack header"))
+			}
+			let stuffing = (psBuf[off + 13] & 0x07u8) as I64
+			if !HasBytes(n, off + 14, stuffing) {
+				return .Err(NewHubError(.InvalidPacket, "iot-media-hub: truncated MPEG-PS pack stuffing"))
+			}
+			off += 14 + stuffing
+			continue
+		}
+
+		// 2. Program End (`0x000001B9`)
+		if code == 0xB9u8 {
+			break
+		}
+
+		// 3. System Header (`0xBB`), Program Stream Map (`0xBC`), Padding (`0xBE`), Private (`0xBF`/`0xBD`)
+		if code == 0xBBu8 || code == 0xBCu8 || code == 0xBEu8 || code == 0xBFu8 || code == 0xBDu8 {
+			if !HasBytes(n, off, 6) {
+				return .Err(NewHubError(.InvalidPacket, "iot-media-hub: truncated MPEG-PS system/PSM header"))
+			}
+			let segLen = ((psBuf[off + 4] as I64) << 8) | (psBuf[off + 5] as I64)
+			if !HasBytes(n, off + 6, segLen) {
+				return .Err(NewHubError(.InvalidPacket, "iot-media-hub: MPEG-PS system/PSM length out of bounds"))
+			}
+			off += 6 + segLen
+			continue
+		}
+
+		// 4. Video PES (`0xE0..0xEF`) or Audio PES (`0xC0..0xDF`)
+		let isVideo = code >= 0xE0u8 && code <= 0xEFu8
+		let isAudio = code >= 0xC0u8 && code <= 0xDFu8
+		if isVideo || isAudio {
+			if !HasBytes(n, off, 9) {
+				return .Err(NewHubError(.InvalidPacket, "iot-media-hub: truncated MPEG-PS PES header"))
+			}
+			let pesLen = ((psBuf[off + 4] as I64) << 8) | (psBuf[off + 5] as I64)
+			if pesLen < 3 || !HasBytes(n, off + 6, pesLen) {
+				return .Err(NewHubError(.InvalidPacket, "iot-media-hub: MPEG-PS PES length out of bounds"))
+			}
+			let flags2 = psBuf[off + 7]
+			let hdrDataLen = psBuf[off + 8] as I64
+			if pesLen - 3 < hdrDataLen {
+				return .Err(NewHubError(.InvalidPacket, "iot-media-hub: MPEG-PS PES header_data_length exceeds PES"))
+			}
+			var ptsMs = lastPtsMs
+			if (flags2 & 0x80u8) != 0u8 && hdrDataLen >= 5 {
+				let pts90k = ParsePesPts90k(psBuf, off + 9)
+				ptsMs = (pts90k / 90u64) as U32
+				lastPtsMs = ptsMs
+			}
+			let payStart = off + 9 + hdrDataLen
+			let payLen = off + 6 + pesLen - payStart
+			if payLen > 0 {
+				let paySlice = psBuf[payStart..payStart + payLen]
+				if isVideo {
+					let nalus = SplitAnnexBNalus(paySlice)
+					if nalus.Len() > 0 {
+						var ni: I64 = 0
+						for ni < nalus.Len() {
+							out.Push(DemuxedPsFrame{ isVideo: true; ptsMs: ptsMs; data: nalus[ni] })
+							ni += 1
+						}
+					} else {
+						let raw = List[U8].WithCapacity(payLen)
+						raw.AppendSlice(paySlice)
+						out.Push(DemuxedPsFrame{ isVideo: true; ptsMs: ptsMs; data: raw })
+					}
+				} else {
+					let raw = List[U8].WithCapacity(payLen)
+					raw.AppendSlice(paySlice)
+					out.Push(DemuxedPsFrame{ isVideo: false; ptsMs: ptsMs; data: raw })
+				}
+			}
+			off += 6 + pesLen
+			continue
+		}
+
+		// Unknown start code: advance past 3-byte prefix safely.
+		off += 3
+	}
+	.Ok(out)
+}
+
+/// Demuxes a GB/T 28181 MPEG-PS packet and publishes all extracted H.264 NALUs into `registry`.
+pub fun IngestMpegPsToStream(psBuf: Slice[U8], streamId: String, var registry: StreamRegistry) -> I64 ! HubError {
+	try ValidateStreamId(streamId)
+	let frames = try DemuxMpegPs(psBuf)
+	var pushed: I64 = 0
+	var i: I64 = 0
+	for i < frames.Len() {
+		if frames[i].isVideo {
+			try registry.PublishNalu(streamId, frames[i].ptsMs, frames[i].data.AsSlice())
+			pushed += 1
+		}
+		i += 1
+	}
+	.Ok(pushed)
+}
+
+/// Builds a minimal compliant MPEG-PS pack carrying an H.264 Annex-B video PES (useful for encoders & tests).
+pub fun BuildMpegPsVideoPack(ptsMs: U32, annexB: Slice[U8]) -> List[U8] {
+	let pesPayloadLen = 8 + annexB.Len()
+	let out = List[U8].WithCapacity(14 + 6 + pesPayloadLen)
+	// Pack Header (0x000001BA, 14 bytes, 0 stuffing)
+	out.Push(0x00u8)
+	out.Push(0x00u8)
+	out.Push(0x01u8)
+	out.Push(0xBAu8)
+	out.Push(0x44u8)
+	out.Push(0x00u8)
+	out.Push(0x04u8)
+	out.Push(0x00u8)
+	out.Push(0x04u8)
+	out.Push(0x01u8)
+	out.Push(0x01u8)
+	out.Push(0x89u8)
+	out.Push(0xC3u8)
+	out.Push(0xF8u8) // stuffing = 0
+	// Video PES (0x000001E0)
+	out.Push(0x00u8)
+	out.Push(0x00u8)
+	out.Push(0x01u8)
+	out.Push(0xE0u8)
+	out.Push(((pesPayloadLen >> 8) & 0xFF) as U8)
+	out.Push((pesPayloadLen & 0xFF) as U8)
+	out.Push(0x80u8)
+	out.Push(0x80u8) // PTS present
+	out.Push(5u8)
+	AppendPesTimestamp(out, 0x20u8, ptsMs as U64 * 90u64)
+	out.AppendSlice(annexB)
+	out
+}
+
+// --- GB/T 28181 SIP Session State Machine (REGISTER/MESSAGE/INVITE/ACK/BYE + Digest Anti-Replay) ---
+
+/// Dialog state for an active GB/T 28181 media invite session.
+pub enum GbSipDialogState {
+	Inviting
+	Streaming
+	Closed
+}
+
+def GbSipDialogState: Eq, ToString {
+	pub fun Eq(self, other: GbSipDialogState) -> Bool {
+		match self {
+			.Inviting => match other {
+				.Inviting => true
+				_ => false
+			}
+			.Streaming => match other {
+				.Streaming => true
+				_ => false
+			}
+			.Closed => match other {
+				.Closed => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Inviting => "inviting"
+			.Streaming => "streaming"
+			.Closed => "closed"
+		}
+	}
+}
+
+/// Registered GB/T 28181 device record.
+pub struct GbRegisteredDevice {
+	pub deviceId: String
+	pub uri: String
+	pub lastKeepaliveMs: I64
+}
+
+/// Active GB/T 28181 INVITE/ACK/BYE media session.
+pub struct GbSipSession {
+	pub callId: String
+	pub deviceId: String
+	pub streamId: String
+	pub ssrc10: String
+	pub state: GbSipDialogState
+}
+
+/// Formatted SIP/2.0 response produced by `Gb28181SipServer`.
+pub struct GbSipResponse {
+	pub statusCode: I64
+	pub reason: String
+	pub wire: String
+}
+
+/// Minimal production GB/T 28181 SIP session state machine with Digest authentication (`nc` anti-replay),
+/// Keepalive tracking, and `INVITE`/`ACK`/`BYE` stream activation in `StreamRegistry`.
+pub struct Gb28181SipServer {
+	pub realm: String
+	pub user: String
+	pub password: String
+	pub mediaRecvIp: String
+	pub mediaRecvPort: U16
+	pub auth: rtsp.DigestAuthenticator
+	pub devices: Map[String, GbRegisteredDevice]
+	pub sessions: Map[String, GbSipSession]
+}
+
+def Gb28181SipServer {
+	pub fun New(
+		realm: String,
+		user: String,
+		password: String,
+		secret: Slice[U8],
+		mediaRecvIp: String,
+		mediaRecvPort: U16,
+	) -> Gb28181SipServer {
+		Gb28181SipServer{
+			realm: realm
+			user: user
+			password: password
+			mediaRecvIp: mediaRecvIp
+			mediaRecvPort: mediaRecvPort
+			auth: rtsp.DigestAuthenticator.New(realm, secret)
+			devices: [:]
+			sessions: [:]
+		}
+	}
+
+	pub fun Close(var self) {
+		self.auth.Close()
+	}
+
+	fun FormatSipResp(
+		status: I64,
+		reason: String,
+		req: rtsp.SipRequest,
+		extraHdr: String,
+		contentType: String,
+		body: String,
+	) -> GbSipResponse {
+		let sb = StringBuilder.WithCapacity(512)
+		sb.Append("SIP/2.0 ")
+		sb.AppendI64(status)
+		sb.Append(" ")
+		sb.Append(reason)
+		sb.Append("\r\nVia: ")
+		sb.Append(req.via)
+		sb.Append("\r\nFrom: ")
+		sb.Append(req.fromHeader)
+		sb.Append("\r\nTo: ")
+		sb.Append(req.toHeader)
+		sb.Append("\r\nCall-ID: ")
+		sb.Append(req.callId)
+		sb.Append("\r\nCSeq: ")
+		sb.Append(req.cseq)
+		sb.Append("\r\n")
+		if extraHdr.Len() > 0 {
+			sb.Append(extraHdr)
+			sb.Append("\r\n")
+		}
+		if contentType.Len() > 0 {
+			sb.Append("Content-Type: ")
+			sb.Append(contentType)
+			sb.Append("\r\n")
+		}
+		sb.Append("Content-Length: ")
+		sb.AppendI64(body.Bytes().Len())
+		sb.Append("\r\n\r\n")
+		if body.Len() > 0 {
+			sb.Append(body)
+		}
+		GbSipResponse{ statusCode: status; reason: reason; wire: sb.Build() }
+	}
+
+	/// Extracts a safe stream/device identifier from a SIP URI or `From:` header.
+	fun ExtractDeviceId(rawFrom: String) -> String {
+		// e.g. "<sip:34020000001320000001@127.0.0.1>" -> "34020000001320000001"
+		var s = rawFrom
+		if let .Some(sipIdx) = s.IndexOf("sip:") {
+			s = s.Slice(sipIdx + 4, s.Len())
+		}
+		if let .Some(atIdx) = s.IndexOf("@") {
+			s = s.Slice(0, atIdx)
+		}
+		let sb = StringBuilder.WithCapacity(s.Len())
+		var i: I64 = 0
+		for i < s.Len() && i < 64 {
+			let c = s.ByteAt(i)
+			if (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') ||
+					(c >= b'0' && c <= b'9') || c == b'-' || c == b'_' {
+				sb.AppendByte(c)
+			}
+			i += 1
+		}
+		let id = sb.Build()
+		if id.Len() > 0 { id } else { "gb_device" }
+	}
+
+	/// Extracts the `Authorization:` header value from raw SIP wire bytes (case-insensitive).
+	fun ExtractSipAuthorization(sipWire: Slice[U8]) -> String {
+		let text = String.FromBytes(sipWire)
+		let hdrPart = match text.IndexOf("\r\n\r\n") {
+			.Some(idx) => text.Slice(0, idx)
+			.None => text
+		}
+		let lines = hdrPart.Split("\r\n")
+		var i: I64 = 1
+		for i < lines.Len() {
+			let ln = lines[i]
+			let low = ln.ToAsciiLower()
+			if low.StartsWith("authorization:") {
+				return ln.Slice(14, ln.Len()).Trim()
+			}
+			i += 1
+		}
+		""
+	}
+
+	/// Processes a raw SIP request (`REGISTER`, `MESSAGE`, `INVITE`, `ACK`, `BYE`) enforcing Digest
+	/// authentication (`nc` anti-replay) on `REGISTER` and wiring `INVITE`/`ACK` into `registry`.
+	pub fun HandleSipRequest(
+		var self,
+		sipWire: Slice[U8],
+		nowMs: I64,
+		var registry: StreamRegistry,
+	) -> GbSipResponse ! HubError {
+		let req = match rtsp.ParseSipRequest(sipWire) {
+			.Ok(r) => r
+			.Err(e) => {
+				if e.kind == .HeaderInjection {
+					return .Err(NewHubError(.HeaderInjection, e.message))
+				}
+				return .Err(NewHubError(.InvalidPacket, e.message))
+			}
+		}
+		let devId = Gb28181SipServer.ExtractDeviceId(req.fromHeader)
+		let authHeader = Gb28181SipServer.ExtractSipAuthorization(sipWire)
+
+		match req.method {
+			.Register => {
+				if authHeader.Bytes().Len() == 0 {
+					let ch = self.auth.IssueChallenge(.Sha256)
+					return .Ok(Gb28181SipServer.FormatSipResp(401, "Unauthorized", req, "WWW-Authenticate: " + ch, "", ""))
+				}
+				match self.auth.VerifyAuthorization(authHeader, self.user, self.password, "REGISTER", req.uri) {
+					.Ok(_) => {}
+					.Err(e) => {
+						let ch = self.auth.IssueChallenge(.Sha256)
+						return .Ok(Gb28181SipServer.FormatSipResp(
+							401,
+							"Unauthorized",
+							req,
+							"WWW-Authenticate: " + ch + "\r\nX-Auth-Error: " + e.kind.ToString(),
+							"",
+							"",
+						))
+					}
+				}
+				if !self.devices.Has(devId) && self.devices.Len() >= MAX_REGISTERED_CAMERAS {
+					return .Ok(Gb28181SipServer.FormatSipResp(503, "Service Unavailable", req, "", "", ""))
+				}
+				self.devices.Set(devId, GbRegisteredDevice{ deviceId: devId; uri: req.uri; lastKeepaliveMs: nowMs })
+				.Ok(Gb28181SipServer.FormatSipResp(200, "OK", req, "", "", ""))
+			}
+			.Message => {
+				if !self.devices.Has(devId) {
+					return .Ok(Gb28181SipServer.FormatSipResp(403, "Forbidden", req, "", "", ""))
+				}
+				let bodyStr = req.body
+				// Reject XXE / DOCTYPE in SIP MESSAGE XML payloads
+				if bodyStr.ToAsciiLower().Contains("<!doctype") || bodyStr.ToAsciiLower().Contains("<!entity") {
+					return .Err(NewHubError(.XxeDetected, "iot-media-hub: XXE blocked in GB28181 MESSAGE"))
+				}
+				if let .Some(dev) = self.devices.Get(devId) {
+					self.devices.Set(
+						devId,
+						GbRegisteredDevice{ deviceId: dev.deviceId; uri: dev.uri; lastKeepaliveMs: nowMs },
+					)
+				}
+				.Ok(Gb28181SipServer.FormatSipResp(200, "OK", req, "", "", ""))
+			}
+			.Invite => {
+				if !self.devices.Has(devId) {
+					return .Ok(Gb28181SipServer.FormatSipResp(403, "Forbidden", req, "", "", ""))
+				}
+				if !self.sessions.Has(req.callId) && self.sessions.Len() >= MAX_REGISTERED_CAMERAS * 2 {
+					return .Ok(Gb28181SipServer.FormatSipResp(503, "Service Unavailable", req, "", "", ""))
+				}
+				let streamId = "gb_" + devId
+				let safeStreamId = if streamId.Len() > 64 {
+					streamId.Slice(0, 64)
+				} else {
+					streamId
+				}
+				try ValidateStreamId(safeStreamId)
+				let ssrc10 = "0100000001"
+				let sdp = match rtsp.BuildGbInviteSdp(devId, self.mediaRecvIp, self.mediaRecvPort, ssrc10) {
+					.Ok(s) => s
+					.Err(e) => return .Err(NewHubError(.IotFailed, e.message))
+				}
+				self.sessions.Set(req.callId, GbSipSession{
+					callId: req.callId
+					deviceId: devId
+					streamId: safeStreamId
+					ssrc10: ssrc10
+					state: .Inviting
+				})
+				.Ok(Gb28181SipServer.FormatSipResp(200, "OK", req, "", "APPLICATION/SDP", sdp))
+			}
+			.Ack => {
+				match self.sessions.Get(req.callId) {
+					.Some(sess) => {
+						if sess.state == .Inviting {
+							_ = try registry.GetOrCreate(sess.streamId)
+							self.sessions.Set(req.callId, GbSipSession{
+								callId: sess.callId
+								deviceId: sess.deviceId
+								streamId: sess.streamId
+								ssrc10: sess.ssrc10
+								state: .Streaming
+							})
+						}
+						.Ok(Gb28181SipServer.FormatSipResp(200, "OK", req, "", "", ""))
+					}
+					.None => .Ok(Gb28181SipServer.FormatSipResp(481, "Call/Transaction Does Not Exist", req, "", "", ""))
+				}
+			}
+			.Bye => {
+				match self.sessions.Get(req.callId) {
+					.Some(sess) => {
+						self.sessions.Set(req.callId, GbSipSession{
+							callId: sess.callId
+							deviceId: sess.deviceId
+							streamId: sess.streamId
+							ssrc10: sess.ssrc10
+							state: .Closed
+						})
+						.Ok(Gb28181SipServer.FormatSipResp(200, "OK", req, "", "", ""))
+					}
+					.None => .Ok(Gb28181SipServer.FormatSipResp(481, "Call/Transaction Does Not Exist", req, "", "", ""))
+				}
+			}
+		}
+	}
+}

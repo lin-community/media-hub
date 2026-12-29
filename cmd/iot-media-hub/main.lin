@@ -1,17 +1,32 @@
 //! Standalone single-binary CLI for `iot-media-hub` launching concurrent HTTP (loom-ui +
-//! HTTP-FLV + LL-HLS + MJPEG + Danmaku + IoT Telemetry), RTMP 1.0, and RTSP 1.0 listeners.
+//! HTTP-FLV + playable HLS MPEG-TS + LL-HLS + MJPEG + Danmaku + IoT Telemetry), RTMP 1.0,
+//! RTSP 1.0, and optional v0.2 UDP RTP/RTCP, embedded `smart-mqtt` broker, HTTPS, and RTMPS
+//! TLS 1.3 (+ optional mTLS) listeners.
 //!
 //! Usage:
 //!   iot-media-hub [--http-listen 127.0.0.1:18080] [--rtmp-listen 127.0.0.1:11935]
-//!                 [--rtsp-listen 127.0.0.1:18554]
+//!                 [--rtsp-listen 127.0.0.1:18554] [--mqtt-listen 127.0.0.1:1883]
+//!                 [--rtp-udp-listen 127.0.0.1:30000] [--rtcp-udp-listen 127.0.0.1:30001]
+//!                 [--https-listen 127.0.0.1:18443] [--rtmps-listen 127.0.0.1:11936]
+//!                 [--tls-cert cert.pem --tls-key key.pem [--tls-ca ca.pem] [--tls-require-client-cert]]
 
 import iot_media_hub
+import std.fs
 import std.os
 import std.time
 
 pub fun Main() -> I64 {
 	let args = os.Args()
 	var cfg = iot_media_hub.HubServerConfig.Default()
+	var mqttListen = ""
+	var rtpUdpListen = ""
+	var rtcpUdpListen = ""
+	var httpsListen = ""
+	var rtmpsListen = ""
+	var tlsCertPath = ""
+	var tlsKeyPath = ""
+	var tlsCaPath = ""
+	var tlsRequireClientCert = false
 
 	var i: I64 = 1
 	for i < args.Len() {
@@ -25,6 +40,33 @@ pub fun Main() -> I64 {
 		} else if a == "--rtsp-listen" && i + 1 < args.Len() {
 			cfg.rtspListenAddr = args[i + 1]
 			i += 2
+		} else if a == "--mqtt-listen" && i + 1 < args.Len() {
+			mqttListen = args[i + 1]
+			i += 2
+		} else if a == "--rtp-udp-listen" && i + 1 < args.Len() {
+			rtpUdpListen = args[i + 1]
+			i += 2
+		} else if a == "--rtcp-udp-listen" && i + 1 < args.Len() {
+			rtcpUdpListen = args[i + 1]
+			i += 2
+		} else if a == "--https-listen" && i + 1 < args.Len() {
+			httpsListen = args[i + 1]
+			i += 2
+		} else if a == "--rtmps-listen" && i + 1 < args.Len() {
+			rtmpsListen = args[i + 1]
+			i += 2
+		} else if a == "--tls-cert" && i + 1 < args.Len() {
+			tlsCertPath = args[i + 1]
+			i += 2
+		} else if a == "--tls-key" && i + 1 < args.Len() {
+			tlsKeyPath = args[i + 1]
+			i += 2
+		} else if a == "--tls-ca" && i + 1 < args.Len() {
+			tlsCaPath = args[i + 1]
+			i += 2
+		} else if a == "--tls-require-client-cert" {
+			tlsRequireClientCert = true
+			i += 1
 		} else {
 			i += 1
 		}
@@ -37,7 +79,101 @@ pub fun Main() -> I64 {
 			return 1
 		}
 	}
-	Println("IOT_MEDIA_HUB_READY http=${srv.httpAddr} rtmp=${srv.rtmpAddr} rtsp=${srv.rtspAddr}")
+
+	var statusLine = "IOT_MEDIA_HUB_READY http=${srv.httpAddr} rtmp=${srv.rtmpAddr} rtsp=${srv.rtspAddr}"
+
+	if mqttListen.Len() > 0 {
+		var mHub = match iot_media_hub.IotMqttHub.New(mqttListen) {
+			.Ok(h) => h
+			.Err(e) => {
+				Println("iot-media-hub mqtt config error: ${e.message}")
+				return 1
+			}
+		}
+		let mPort = match mHub.Start() {
+			.Ok(p) => p
+			.Err(e) => {
+				Println("iot-media-hub mqtt start error: ${e.message}")
+				return 1
+			}
+		}
+		statusLine = "${statusLine} mqtt=${mqttListen}(port=${mPort})"
+	}
+
+	if rtpUdpListen.Len() > 0 {
+		let rtcpAddr = if rtcpUdpListen.Len() > 0 {
+			rtcpUdpListen
+		} else {
+			"127.0.0.1:0"
+		}
+		let rtpSrv = match iot_media_hub.UdpRtpMediaReceiver.Start(rtpUdpListen, rtcpAddr, "demo", 0u32, .Some(srv.SharedState())) {
+			.Ok(r) => r
+			.Err(e) => {
+				Println("iot-media-hub rtp-udp start error: ${e.message}")
+				return 1
+			}
+		}
+		statusLine = "${statusLine} rtp_udp=${rtpSrv.rtpAddr} rtcp_udp=${rtpSrv.rtcpAddr}"
+	}
+
+	if httpsListen.Len() > 0 || rtmpsListen.Len() > 0 {
+		if tlsCertPath.Len() == 0 || tlsKeyPath.Len() == 0 {
+			Println("iot-media-hub tls config error: --tls-cert and --tls-key are required for HTTPS/RTMPS")
+			return 1
+		}
+		let certPem = match fs.ReadText(tlsCertPath) {
+			.Ok(s) => s
+			.Err(e) => {
+				Println("iot-media-hub read --tls-cert error: ${e.ToString()}")
+				return 1
+			}
+		}
+		let keyPem = match fs.ReadText(tlsKeyPath) {
+			.Ok(s) => s
+			.Err(e) => {
+				Println("iot-media-hub read --tls-key error: ${e.ToString()}")
+				return 1
+			}
+		}
+		var caPem = ""
+		if tlsCaPath.Len() > 0 {
+			caPem = match fs.ReadText(tlsCaPath) {
+				.Ok(s) => s
+				.Err(e) => {
+					Println("iot-media-hub read --tls-ca error: ${e.ToString()}")
+					return 1
+				}
+			}
+		}
+		let tlsCfg = iot_media_hub.HubTlsConfig{
+			certPem: certPem
+			keyPem: keyPem
+			requireClientAuth: tlsRequireClientCert
+			clientRootCaPem: caPem
+		}
+		if httpsListen.Len() > 0 {
+			let httpsSrv = match iot_media_hub.HubHttpsServer.Start(httpsListen, tlsCfg, srv.SharedState()) {
+				.Ok(h) => h
+				.Err(e) => {
+					Println("iot-media-hub https start error: ${e.message}")
+					return 1
+				}
+			}
+			statusLine = "${statusLine} https=${httpsSrv.listenAddr}"
+		}
+		if rtmpsListen.Len() > 0 {
+			let rtmpsSrv = match iot_media_hub.HubRtmpsServer.Start(rtmpsListen, tlsCfg, srv.SharedState()) {
+				.Ok(r) => r
+				.Err(e) => {
+					Println("iot-media-hub rtmps start error: ${e.message}")
+					return 1
+				}
+			}
+			statusLine = "${statusLine} rtmps=${rtmpsSrv.listenAddr}"
+		}
+	}
+
+	Println(statusLine)
 	for true {
 		time.SleepMillis(1000)
 	}

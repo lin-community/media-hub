@@ -1,0 +1,818 @@
+@file:When(BuildTarget.IS_TEST)
+
+import mqtt
+import rtsp
+import std.net
+import std.strings
+import std.testing
+import std.time
+import tls
+
+@Test
+fun TestV02PlayableHlsMpegTsMuxValidationAndTraversalGuard(t: ^testing.Test) {
+	// 1. ValidateTsSegmentFileName strictly allows seg_<digits>.ts and blocks traversal
+	t.Assert(ValidateTsSegmentFileName("seg_1.ts") == .Some(1))
+	t.Assert(ValidateTsSegmentFileName("seg_12345.ts") == .Some(12345))
+	t.Assert(ValidateTsSegmentFileName("../seg_1.ts").IsNone())
+	t.Assert(ValidateTsSegmentFileName("seg_1.ts/..").IsNone())
+	t.Assert(ValidateTsSegmentFileName("seg_abc.ts").IsNone())
+	t.Assert(ValidateTsSegmentFileName("secret.ts").IsNone())
+
+	// 2. Publish 2 GOPs into LiveStream -> verifies real 188B MPEG-TS segment with PAT/PMT/PES + 0x47 sync
+	var stream = match LiveStream.New("hls_cam") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let sps: Array[U8, 4] = [0x67u8, 0x42u8, 0x00u8, 0x1Eu8]
+	let pps: Array[U8, 4] = [0x68u8, 0xCEu8, 0x3Cu8, 0x80u8]
+	let idr1: Array[U8, 8] = [0x65u8, 0x88u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8]
+	let delta1: Array[U8, 6] = [0x41u8, 0x9Au8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+	let idr2: Array[U8, 8] = [0x65u8, 0x88u8, 0x77u8, 0x88u8, 0x99u8, 0x00u8, 0x11u8, 0x22u8]
+
+	t.Assert(stream.PublishH264Nalu(0u32, sps.AsSlice()).IsOk())
+	t.Assert(stream.PublishH264Nalu(0u32, pps.AsSlice()).IsOk())
+	t.Assert(stream.PublishH264Nalu(33u32, idr1.AsSlice()).IsOk())
+	t.Assert(stream.PublishH264Nalu(66u32, delta1.AsSlice()).IsOk())
+	// Second keyframe rolls segment 1 into bounded sliding window with muxed `.ts` bytes!
+	t.Assert(stream.PublishH264Nalu(1000u32, idr2.AsSlice()).IsOk())
+
+	let playlist = stream.RenderHlsTsPlaylist()
+	t.Assert(playlist.Contains("#EXTM3U"))
+	t.Assert(playlist.Contains("#EXT-X-TARGETDURATION:2"))
+	t.Assert(playlist.Contains("/live/hls_cam/seg_1.ts"))
+	t.Assert(playlist.Contains("/live/hls_cam/seg_2.ts"))
+
+	let seg1 = match stream.GetTsSegment(1) {
+		.Some(b) => b
+		.None => {
+			t.Fail("expected seg_1.ts bytes")
+			return
+		}
+	}
+	t.Assert(seg1.Len() >= TS_PACKET_SIZE * 4)
+	t.Equal(seg1.Len() % TS_PACKET_SIZE, 0)
+	// Every 188-byte TS packet MUST begin with sync byte 0x47
+	var off: I64 = 0
+	for off < seg1.Len() {
+		t.Equal(seg1[off], TS_SYNC_BYTE)
+		off += TS_PACKET_SIZE
+	}
+	// Packet 0 is PAT (PID 0x0000, table_id 0x00)
+	t.Equal(seg1[1] & 0x1Fu8, 0x00u8)
+	t.Equal(seg1[2], 0x00u8)
+	t.Equal(seg1[5], 0x00u8)
+	// Packet 1 is PMT (PID 0x1000, table_id 0x02)
+	let pmtOff = TS_PACKET_SIZE
+	t.Equal(seg1[pmtOff + 1] & 0x1Fu8, 0x10u8)
+	t.Equal(seg1[pmtOff + 2], 0x00u8)
+	t.Equal(seg1[pmtOff + 5], 0x02u8)
+	// Packet 2 is Video PES (PID 0x0100, PUSI=1, contains PES start code 00 00 01 E0)
+	let vOff = TS_PACKET_SIZE * 2
+	t.Equal(seg1[vOff + 1] & 0x1Fu8, 0x01u8)
+	t.Equal(seg1[vOff + 2], 0x00u8)
+	var foundPes = false
+	var vi = vOff + 4
+	for vi <= vOff + TS_PACKET_SIZE - 4 {
+		if seg1[vi] == 0x00u8 && seg1[vi + 1] == 0x00u8 && seg1[vi + 2] == 0x01u8 && seg1[vi + 3] == 0xE0u8 {
+			foundPes = true
+			break
+		}
+		vi += 1
+	}
+	t.Assert(foundPes)
+}
+
+@Test
+fun TestV02Gb28181MpegPsDemuxAndSipStateMachine(t: ^testing.Test) {
+	// 1. MPEG-PS Pack + PES demux -> H.264 SPS/PPS/IDR into StreamRegistry
+	let annexB = List[U8].New()
+	let sps: Array[U8, 4] = [0x67u8, 0x42u8, 0x00u8, 0x1Eu8]
+	let pps: Array[U8, 4] = [0x68u8, 0xCEu8, 0x3Cu8, 0x80u8]
+	let idr: Array[U8, 6] = [0x65u8, 0x88u8, 0x12u8, 0x34u8, 0x56u8, 0x78u8]
+	let sc: Array[U8, 4] = [0x00u8, 0x00u8, 0x00u8, 0x01u8]
+	annexB.AppendSlice(sc.AsSlice())
+	annexB.AppendSlice(sps.AsSlice())
+	annexB.AppendSlice(sc.AsSlice())
+	annexB.AppendSlice(pps.AsSlice())
+	annexB.AppendSlice(sc.AsSlice())
+	annexB.AppendSlice(idr.AsSlice())
+
+	let psPack = BuildMpegPsVideoPack(500u32, annexB.AsSlice())
+	var reg = StreamRegistry.New()
+	let nPushed = match IngestMpegPsToStream(psPack.AsSlice(), "gb_cam01", var reg) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("IngestMpegPsToStream failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(nPushed, 3)
+	let idx = reg.FindIndex("gb_cam01")
+	t.Assert(idx >= 0)
+	t.Equal(reg.streams[idx].totalFrames, 1) // 1 IDR frame (SPS/PPS stored in GopCache)
+
+	// Truncated MPEG-PS pack header rejected fail-closed
+	let truncPs: Array[U8, 8] = [0x00u8, 0x00u8, 0x01u8, 0xBAu8, 0x44u8, 0x00u8, 0x04u8, 0x00u8]
+	t.Assert(DemuxMpegPs(truncPs.AsSlice()).IsErr())
+
+	// 2. GB/T 28181 SIP State Machine: REGISTER (401 -> Digest 200 -> replay 401) -> MESSAGE -> INVITE -> ACK -> BYE
+	var sipSrv = Gb28181SipServer.New(
+		"3402000000",
+		"34020000001320000001",
+		"gbpass123",
+		"gb28181-sip-secret-key-2026".Bytes(),
+		"127.0.0.1",
+		30000u16,
+	)
+	defer sipSrv.Close()
+
+	let regReq1 = "REGISTER sip:34020000002000000001@127.0.0.1:5060 SIP/2.0\r\n" +
+		"Via: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-1\r\n" +
+		"From: <sip:34020000001320000001@3402000000>;tag=t1\r\n" +
+		"To: <sip:34020000001320000001@3402000000>\r\n" +
+		"Call-ID: reg-call-1\r\nCSeq: 1 REGISTER\r\nContent-Length: 0\r\n\r\n"
+	let r1 = match sipSrv.HandleSipRequest(regReq1.Bytes(), 1000, var reg) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(r1.statusCode, 401)
+	t.Assert(r1.wire.Contains("WWW-Authenticate: Digest "))
+
+	// Extract WWW-Authenticate challenge nonce and build valid SHA-256 Digest response
+	let nStart = match r1.wire.IndexOf("nonce=\"") {
+		.Some(k) => k + 7
+		.None => {
+			t.Fail("missing nonce in 401 challenge")
+			return
+		}
+	}
+	let r1Bytes = r1.wire.Bytes()
+	var nEnd = nStart
+	for nEnd < r1Bytes.Len() && r1Bytes[nEnd] != b'"' {
+		nEnd += 1
+	}
+	let nonce = String.FromBytes(r1Bytes[nStart..nEnd])
+	let sipUri = "sip:34020000002000000001@127.0.0.1:5060"
+	let digResp = rtsp.ComputeDigestResponse(
+		.Sha256,
+		"34020000001320000001",
+		"3402000000",
+		"gbpass123",
+		"REGISTER",
+		sipUri,
+		nonce,
+		"00000001",
+		"clientnonce01",
+		"auth",
+	)
+	let authHdr = #"Digest username="34020000001320000001", realm="3402000000", nonce="$#{nonce}", uri="$#{sipUri}", response="$#{digResp}", qop=auth, nc=00000001, cnonce="clientnonce01""#
+	let regReq2 = "REGISTER sip:34020000002000000001@127.0.0.1:5060 SIP/2.0\r\n" +
+		"Via: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-2\r\n" +
+		"From: <sip:34020000001320000001@3402000000>;tag=t1\r\n" +
+		"To: <sip:34020000001320000001@3402000000>\r\n" +
+		"Call-ID: reg-call-1\r\nCSeq: 2 REGISTER\r\nAuthorization: " + authHdr +
+		"\r\nContent-Length: 0\r\n\r\n"
+	let r2 = match sipSrv.HandleSipRequest(regReq2.Bytes(), 2000, var reg) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(r2.statusCode, 200)
+
+	// Replaying the exact same Digest nc=00000001 MUST be rejected with 401!
+	let rReplay = match sipSrv.HandleSipRequest(regReq2.Bytes(), 2100, var reg) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rReplay.statusCode, 401)
+
+	// MESSAGE Keepalive
+	let kaXml = rtsp.BuildGbKeepaliveXml(1u32, "34020000001320000001", "OK")
+	let msgReq = "MESSAGE sip:34020000002000000001@127.0.0.1:5060 SIP/2.0\r\n" +
+		"Via: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-3\r\n" +
+		"From: <sip:34020000001320000001@3402000000>;tag=t2\r\n" +
+		"To: <sip:34020000002000000001@3402000000>\r\n" +
+		"Call-ID: ka-1\r\nCSeq: 3 MESSAGE\r\nContent-Type: Application/MANSCDP+xml\r\nContent-Length: " +
+		kaXml.Bytes().Len().ToString() + "\r\n\r\n" + kaXml
+	let rKa = match sipSrv.HandleSipRequest(msgReq.Bytes(), 3000, var reg) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rKa.statusCode, 200)
+
+	// INVITE -> ACK -> BYE
+	let invReq = "INVITE sip:34020000001320000001@127.0.0.1:5060 SIP/2.0\r\n" +
+		"Via: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-4\r\n" +
+		"From: <sip:34020000001320000001@3402000000>;tag=t3\r\n" +
+		"To: <sip:34020000001320000001@3402000000>\r\n" +
+		"Call-ID: media-call-1\r\nCSeq: 4 INVITE\r\nContent-Length: 0\r\n\r\n"
+	let rInv = match sipSrv.HandleSipRequest(invReq.Bytes(), 4000, var reg) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rInv.statusCode, 200)
+	t.Assert(rInv.wire.Contains("m=video 30000 RTP/AVP 96"))
+
+	let ackReq = "ACK sip:34020000001320000001@127.0.0.1:5060 SIP/2.0\r\n" +
+		"Via: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-5\r\n" +
+		"From: <sip:34020000001320000001@3402000000>;tag=t3\r\n" +
+		"To: <sip:34020000001320000001@3402000000>\r\n" +
+		"Call-ID: media-call-1\r\nCSeq: 4 ACK\r\nContent-Length: 0\r\n\r\n"
+	let rAck = match sipSrv.HandleSipRequest(ackReq.Bytes(), 4100, var reg) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rAck.statusCode, 200)
+	t.Assert(reg.FindIndex("gb_34020000001320000001") >= 0)
+
+	let byeReq = "BYE sip:34020000001320000001@127.0.0.1:5060 SIP/2.0\r\n" +
+		"Via: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-6\r\n" +
+		"From: <sip:34020000001320000001@3402000000>;tag=t3\r\n" +
+		"To: <sip:34020000001320000001@3402000000>\r\n" +
+		"Call-ID: media-call-1\r\nCSeq: 5 BYE\r\nContent-Length: 0\r\n\r\n"
+	let rBye = match sipSrv.HandleSipRequest(byeReq.Bytes(), 5000, var reg) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(rBye.statusCode, 200)
+	if let .Some(s) = sipSrv.sessions.Get("media-call-1") {
+		t.Assert(s.state == .Closed)
+	} else {
+		t.Fail("expected closed GB SIP session")
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV02UdpRtpRtcpMediaPlaneAndLossStats(t: ^testing.Test) {
+	// 1. Unit check: 16-bit sequence wraparound (65535 -> 0) and wrong SSRC rejection
+	var unitSess = RtpReceiverSession.New(0xCAFEBABEu32)
+	let sps: Array[U8, 4] = [0x67u8, 0x42u8, 0x00u8, 0x1Eu8]
+	let pWrap1 = match rtsp.BuildRtpPacket(rtsp.RtpHeader.New(96u8, 65535u16, 9000u32, 0xCAFEBABEu32, true), sps.AsSlice()) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	let pWrap2 = match rtsp.BuildRtpPacket(rtsp.RtpHeader.New(96u8, 0u16, 12000u32, 0xCAFEBABEu32, true), sps.AsSlice()) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	let pBadSsrc = match rtsp.BuildRtpPacket(rtsp.RtpHeader.New(96u8, 1u16, 15000u32, 0x11112222u32, true), sps.AsSlice()) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	t.Assert(unitSess.IngestRtpDatagram(pWrap1.AsSlice(), 9000).IsOk())
+	t.Assert(unitSess.IngestRtpDatagram(pWrap2.AsSlice(), 12000).IsOk())
+	t.Assert(unitSess.IngestRtpDatagram(pBadSsrc.AsSlice(), 15000).IsErr())
+	let uStats = unitSess.Stats()
+	t.Equal(uStats.packetsReceived, 2)
+	t.Equal(uStats.packetsLost, 0)
+	t.Equal(uStats.extendedMaxSeq, 0x10000u32)
+
+	// 2. Real UDP loopback RTP/RTCP receiver wired into HubServer
+	var cfg = HubServerConfig.Default()
+	cfg.httpListenAddr = "127.0.0.1:0"
+	cfg.rtmpListenAddr = "127.0.0.1:0"
+	cfg.rtspListenAddr = "127.0.0.1:0"
+	var hub = match HubServer.Start(cfg) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer hub.Stop()
+
+	var udpRx = match UdpRtpMediaReceiver.Start("127.0.0.1:0", "127.0.0.1:0", "udp_live", 0xABCD1234u32, .Some(hub.SharedState())) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer udpRx.Stop()
+
+	let rtpTarget = match net.SocketAddr.Parse(udpRx.rtpAddr) {
+		.Some(a) => a
+		.None => {
+			t.Fail("bad rtpAddr")
+			return
+		}
+	}
+	let rtcpTarget = match net.SocketAddr.Parse(udpRx.rtcpAddr) {
+		.Some(a) => a
+		.None => {
+			t.Fail("bad rtcpAddr")
+			return
+		}
+	}
+	var sender = match net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer sender.Close()
+	sender.SetReadTimeout(time.Duration.FromMillis(3000))
+
+	// Send seq=10 (SPS), SKIP seq=11 (simulate 1 lost packet!), send seq=12 (FU-A IDR start), seq=13 (FU-A IDR end)
+	let pkt10 = match rtsp.BuildRtpPacket(rtsp.RtpHeader.New(96u8, 10u16, 9000u32, 0xABCD1234u32, false), sps.AsSlice()) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("BuildRtpPacket pkt10: " + e.message)
+			return
+		}
+	}
+	// FU-A start (NAL type 5 IDR, FU indicator 0x7C, FU header 0x85)
+	let fuStart: Array[U8, 6] = [0x7Cu8, 0x85u8, 0x88u8, 0x84u8, 0x11u8, 0x22u8]
+	let fuEnd: Array[U8, 6] = [0x7Cu8, 0x45u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8]
+	let pkt12 = match rtsp.BuildRtpPacket(rtsp.RtpHeader.New(96u8, 12u16, 12000u32, 0xABCD1234u32, false), fuStart.AsSlice()) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("BuildRtpPacket pkt12: " + e.message)
+			return
+		}
+	}
+	let pkt13 = match rtsp.BuildRtpPacket(rtsp.RtpHeader.New(96u8, 13u16, 12000u32, 0xABCD1234u32, true), fuEnd.AsSlice()) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("BuildRtpPacket pkt13: " + e.message)
+			return
+		}
+	}
+	t.Assert(sender.SendTo(pkt10.AsSlice(), rtpTarget).IsOk())
+	t.Assert(sender.SendTo(pkt12.AsSlice(), rtpTarget).IsOk())
+	t.Assert(sender.SendTo(pkt13.AsSlice(), rtpTarget).IsOk())
+
+	// Wait briefly for UDP RTP datagrams to be processed
+	var waited: I64 = 0
+	for waited < 1000 {
+		if udpRx.Stats().packetsReceived >= 3 {
+			break
+		}
+		time.SleepMillis(10)
+		waited += 10
+	}
+	let rxStats = udpRx.Stats()
+	t.Equal(rxStats.packetsReceived, 3)
+	t.Equal(rxStats.packetsLost, 1) // seq=11 missing
+	t.Equal(rxStats.framesReassembled, 2) // SPS + FU-A reassembled IDR
+
+	// Send RTCP SR over UDP -> expect real RTCP RR UDP datagram back with loss & LSR!
+	let sr = rtsp.RtcpSr{
+		ssrc: 0xABCD1234u32
+		ntpSec: 0x11223344u32
+		ntpFrac: 0x55667788u32
+		rtpTimestamp: 12000u32
+		packetCount: 4u32
+		octetCount: 16u32
+	}
+	let srWire = rtsp.BuildRtcpSr(sr)
+	t.Assert(sender.SendTo(srWire.AsSlice(), rtcpTarget).IsOk())
+
+	let rrBuf = List[U8].WithCapacity(256)
+	match sender.RecvFrom(rrBuf, 256) {
+		.Ok(meta) => {
+			t.Assert(meta.n >= 32)
+			let rr = match rtsp.ParseRtcpRr(rrBuf.AsSlice()) {
+				.Ok(r) => r
+				.Err(e) => {
+					t.Fail("ParseRtcpRr failed: " + e.message)
+					return
+				}
+			}
+			t.Equal(rr.blocks.Len(), 1)
+			t.Equal(rr.blocks[0].ssrc, 0xABCD1234u32)
+			t.Equal(rr.blocks[0].cumulativeLost, 1i32)
+			t.Equal(rr.blocks[0].lsr, 0x33445566u32)
+		}
+		.Err(e) => t.Fail("RTCP RR recv failed: " + e.ToString())
+	}
+
+	// Verify reassembled H.264 IDR landed in HubState.registry["udp_live"]!
+	let liveFrames = hub.SharedState().WithRead((st: ^HubState) => {
+		let idx = st.registry.FindIndex("udp_live")
+		if idx < 0 {
+			0
+		} else {
+			st.registry.streams[idx].totalFrames
+		}
+	})
+	t.Equal(liveFrames, 1)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV02SmartMqttEmbeddedBrokerTelemetryAlarmAndCmd(t: ^testing.Test) {
+	// 1. Start real embedded smart-mqtt Broker on ephemeral loopback port
+	var mqttHub = match IotMqttHub.New("127.0.0.1:0") {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let mqttPort = match mqttHub.Start() {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer mqttHub.Stop()
+
+	// 2. Connect real mqtt.Client (MQTT 3.1.1) -> SUBSCRIBE "iot/#"
+	var mOpts = mqtt.Options.Default()
+	mOpts.host = "127.0.0.1"
+	mOpts.port = mqttPort as I64
+	mOpts.clientId = "hub-subscriber"
+	mOpts.protocol = .V311
+	mOpts.readTimeoutMs = 4000
+	mOpts.writeTimeoutMs = 4000
+	var cli = match mqtt.Client.ConnectWithOptions(mOpts) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("mqtt.Client connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer cli.Close()
+
+	match cli.Subscribe("iot/#", .AtMostOnce) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("mqtt Subscribe failed: " + e.ToString())
+			return
+		}
+	}
+
+	// 3. Ingest high-temp Modbus RTU (65.5 C > 50.0 C) -> triggers GOP snapshot + MQTT telemetry & alarm!
+	var reg = StreamRegistry.New()
+	let idr: Array[U8, 8] = [0x65u8, 0x88u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8]
+	t.Assert(reg.PublishNalu("demo", 33u32, idr.AsSlice()).IsOk())
+	var iot = match IotGateway.New(50.0, "demo") {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let hotModbus = BuildModbusRtuHoldingResponse(1u8, 655u16) // 65.5 C
+	let val = match mqttHub.IngestModbusAndPublish(var iot, 1u8, 5000, hotModbus.AsSlice(), 0.1, reg) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(val > 65.0 && val < 66.0)
+
+	// Read pushed MQTT messages (telemetry + alarm) from embedded smart-mqtt broker!
+	let m1 = match cli.NextMessage() {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("NextMessage 1 failed: " + e.ToString())
+			return
+		}
+	}
+	let m2 = match cli.NextMessage() {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("NextMessage 2 failed: " + e.ToString())
+			return
+		}
+	}
+	let bothTopics = m1.topic + "|" + m2.topic
+	let bothPayloads = m1.PayloadString() + "|" + m2.PayloadString()
+	t.Assert(bothTopics.Contains("iot/modbus-u1/telemetry"))
+	t.Assert(bothTopics.Contains("iot/modbus-u1/alarm"))
+	t.Assert(bothPayloads.Contains("snapshotBytes"))
+
+	// 4. Client publishes control command on `iot/modbus-u1/cmd` -> captured by IotMqttHub!
+	match cli.PublishString("iot/modbus-u1/cmd", #"{"action":"fan_on"}"#, .AtMostOnce, false) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("PublishString cmd failed: " + e.ToString())
+			return
+		}
+	}
+
+	var wMs: I64 = 0
+	for wMs < 1000 {
+		if mqttHub.ReceivedCommands().Len() >= 1 {
+			break
+		}
+		time.SleepMillis(10)
+		wMs += 10
+	}
+	let cmds = mqttHub.ReceivedCommands()
+	t.Equal(cmds.Len(), 1)
+	t.Equal(cmds[0].topic, "iot/modbus-u1/cmd")
+	t.Assert(cmds[0].payload.Contains("fan_on"))
+	_ = cli.Disconnect()
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV02HttpsHlsFlvAndRtmpsTls13MtlsTermination(t: ^testing.Test) {
+	// 1. Build Server cert + Client CA + valid client cert + rogue client cert
+	let srvRaw = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let srvCertPem = tls.EncodePemBlock("CERTIFICATE", srvRaw.certChainDer[0])
+	let srvKeyPem = match tls.EncodeEd25519Pkcs8Pem(srvRaw.ed25519Seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let caKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let caDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"Media Hub Client CA",
+		caKp.publicKey,
+		"Media Hub Client CA",
+		"20200101000000Z",
+		"20491231235959Z",
+		true,
+		[],
+		[],
+		33,
+		false,
+		false,
+		1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let caPem = tls.EncodePemBlock("CERTIFICATE", caDer)
+
+	let cliKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let cliDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"Media Hub Client CA",
+		cliKp.publicKey,
+		"studio-viewer",
+		"20200101000000Z",
+		"20491231235959Z",
+		false,
+		["studio-viewer"],
+		[],
+		1,
+		false,
+		true,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let cliCertPem = tls.EncodePemBlock("CERTIFICATE", cliDer)
+	let cliKeyPem = match tls.EncodeEd25519Pkcs8Pem(cliKp.seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	// Fail-closed TLS config validation checks
+	t.Assert(HubTlsConfig{ certPem: "bad"; keyPem: "bad" }.BuildTlsServerConfig().IsErr())
+	t.Assert(HubTlsConfig{ certPem: srvCertPem; keyPem: "" }.BuildTlsServerConfig().IsErr())
+	t.Assert(HubTlsConfig{
+		certPem: srvCertPem
+		keyPem: srvKeyPem
+		requireClientAuth: true
+		clientRootCaPem: ""
+	}.BuildTlsServerConfig().IsErr())
+
+	// 2. Start HubServer + HubHttpsServer (mTLS) + HubRtmpsServer (TLS 1.3)
+	var cfg = HubServerConfig.Default()
+	cfg.httpListenAddr = "127.0.0.1:0"
+	cfg.rtmpListenAddr = "127.0.0.1:0"
+	cfg.rtspListenAddr = "127.0.0.1:0"
+	var hub = match HubServer.Start(cfg) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer hub.Stop()
+
+	let httpsCfg = HubTlsConfig{
+		certPem: srvCertPem
+		keyPem: srvKeyPem
+		requireClientAuth: true
+		clientRootCaPem: caPem
+		alpnProtocols: ["http/1.1"]
+	}
+	var httpsSrv = match HubHttpsServer.Start("127.0.0.1:0", httpsCfg, hub.SharedState()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer httpsSrv.Stop()
+
+	let rtmpsCfg = HubTlsConfig{
+		certPem: srvCertPem
+		keyPem: srvKeyPem
+		requireClientAuth: false
+		clientRootCaPem: ""
+		alpnProtocols: []
+	}
+	var rtmpsSrv = match HubRtmpsServer.Start("127.0.0.1:0", rtmpsCfg, hub.SharedState()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer rtmpsSrv.Stop()
+
+	// 3. Valid mTLS HTTPS client fetches FLV + playable HLS index.m3u8 + seg_1.ts!
+	var goodCli = tls.TlsClientConfig.Default()
+	goodCli.serverName = "localhost"
+	t.Assert(goodCli.AddRootCaPem(srvCertPem).IsOk())
+	goodCli.clientCertPem = cliCertPem
+	goodCli.clientKeyPem = cliKeyPem
+
+	let flvUrl = "https://" + httpsSrv.listenAddr + "/live/demo.flv"
+	let flvResp = match tls.HttpsGetWithConfig(flvUrl, goodCli) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("HTTPS mTLS FLV get failed: " + e)
+			return
+		}
+	}
+	t.Equal(flvResp.statusCode, 200)
+	t.Assert(flvResp.body.Len() >= 13 && flvResp.body[0] == b'F' && flvResp.body[1] == b'L' && flvResp.body[2] == b'V')
+
+	let tsUrl = "https://" + httpsSrv.listenAddr + "/live/demo/seg_1.ts"
+	let tsResp = match tls.HttpsGetWithConfig(tsUrl, goodCli) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("HTTPS mTLS .ts get failed: " + e)
+			return
+		}
+	}
+	t.Equal(tsResp.statusCode, 200)
+	t.Assert(tsResp.body.Len() >= TS_PACKET_SIZE * 3)
+	t.Equal(tsResp.body.Len() % TS_PACKET_SIZE, 0)
+	t.Equal(tsResp.body[0], TS_SYNC_BYTE)
+
+	// Path traversal on HTTPS `.ts` route blocked with 400
+	let travUrl = "https://" + httpsSrv.listenAddr + "/live/demo/..secret.ts"
+	let travResp = match tls.HttpsGetWithConfig(travUrl, goodCli) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("HTTPS traversal request failed: " + e)
+			return
+		}
+	}
+	t.Equal(travResp.statusCode, 400)
+
+	// Missing client cert MUST be rejected fail-closed!
+	var noCertCli = tls.TlsClientConfig.Default()
+	noCertCli.serverName = "localhost"
+	t.Assert(noCertCli.AddRootCaPem(srvCertPem).IsOk())
+	t.Assert(tls.HttpsGetWithConfig(flvUrl, noCertCli).IsErr())
+
+	// 4. Real RTMPS client over TLS 1.3 publishes "secure_cam" -> verified in HubState.registry!
+	let rtmpsSa = match net.SocketAddr.Parse(rtmpsSrv.listenAddr) {
+		.Some(a) => a
+		.None => {
+			t.Fail("bad rtmpsAddr")
+			return
+		}
+	}
+	var rtmpsCliCfg = tls.TlsClientConfig.Default()
+	rtmpsCliCfg.serverName = "localhost"
+	t.Assert(rtmpsCliCfg.AddRootCaPem(srvCertPem).IsOk())
+	var rtmpsStream = match tls.TlsClient.Connect("127.0.0.1", rtmpsSa.port as I64, rtmpsCliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("RTMPS TLS connect failed: " + e)
+			return
+		}
+	}
+	defer rtmpsStream.Close()
+
+	// RTMP 1.0 C0+C1 -> S0+S1+S2 -> C2
+	let c0c1 = List[U8].WithCapacity(1 + rtsp.RTMP_HANDSHAKE_LEN)
+	c0c1.Push(rtsp.RTMP_VERSION)
+	var hi: I64 = 0
+	for hi < rtsp.RTMP_HANDSHAKE_LEN {
+		c0c1.Push((hi & 0xFF) as U8)
+		hi += 1
+	}
+	t.Assert(rtmpsStream.WriteAll(c0c1).IsOk())
+	let s0s1s2 = List[U8].WithCapacity(1 + rtsp.RTMP_HANDSHAKE_LEN * 2)
+	t.Assert(ReadExactTls(var rtmpsStream, 1 + rtsp.RTMP_HANDSHAKE_LEN * 2, s0s1s2))
+	let c2 = List[U8].WithCapacity(rtsp.RTMP_HANDSHAKE_LEN)
+	c2.AppendSlice(s0s1s2.AsSlice()[1..1 + rtsp.RTMP_HANDSHAKE_LEN])
+	t.Assert(rtmpsStream.WriteAll(c2).IsOk())
+
+	// Send AMF0 publish("secure_cam") + AVC IDR video tag
+	let pubBody = List[U8].New()
+	_ = rtsp.EncodeAmf0(.StringVal("publish"), pubBody)
+	_ = rtsp.EncodeAmf0(.Number(2.0), pubBody)
+	_ = rtsp.EncodeAmf0(.Null, pubBody)
+	_ = rtsp.EncodeAmf0(.StringVal("secure_cam"), pubBody)
+	let pubWire = match rtsp.MuxRtmpMessage(3u32, 0u32, rtsp.RTMP_MSG_CMD_AMF0, 1u32, pubBody.AsSlice(), 128) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("MuxRtmpMessage publish: " + e.message)
+			return
+		}
+	}
+	t.Assert(rtmpsStream.WriteAll(pubWire).IsOk())
+
+	let avcPay: Array[U8, 11] = [
+		0x17u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x65u8, 0x88u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8,
+	]
+	let vidWire = match rtsp.MuxRtmpMessage(4u32, 100u32, rtsp.RTMP_MSG_VIDEO, 1u32, avcPay.AsSlice(), 128) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("MuxRtmpMessage video: " + e.message)
+			return
+		}
+	}
+	t.Assert(rtmpsStream.WriteAll(vidWire).IsOk())
+
+	var rWait: I64 = 0
+	for rWait < 1000 {
+		let hasCam = hub.SharedState()
+			.WithRead((st: ^HubState) => st.registry.FindIndex("secure_cam") >= 0)
+		if hasCam {
+			break
+		}
+		time.SleepMillis(10)
+		rWait += 10
+	}
+	let secFrames = hub.SharedState().WithRead((st: ^HubState) => {
+		let idx = st.registry.FindIndex("secure_cam")
+		if idx < 0 {
+			0
+		} else {
+			st.registry.streams[idx].totalFrames
+		}
+	})
+	t.Equal(secFrames, 1)
+}

@@ -89,9 +89,12 @@ def HubServer {
 			0x65u8, 0x88u8, 0x84u8, 0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8,
 			0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8,
 		]
+		let delta: Array[U8, 8] = [0x41u8, 0x9Au8, 0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8]
 		try reg.PublishNalu("demo", 0u32, sps.AsSlice())
 		try reg.PublishNalu("demo", 0u32, pps.AsSlice())
 		try reg.PublishNalu("demo", 33u32, idr.AsSlice())
+		try reg.PublishNalu("demo", 500u32, delta.AsSlice())
+		try reg.PublishNalu("demo", 1033u32, idr.AsSlice())
 
 		var iot = try IotGateway.New(cfg.alarmThreshold, "demo")
 		let initModbus = BuildModbusRtuHoldingResponse(1u8, 245u16) // 24.5 C
@@ -165,6 +168,11 @@ def HubServer {
 		_ = spawn { AcceptRtspLoop(sl, sState, sStop) }
 
 		.Ok(srv)
+	}
+
+	/// Returns the shared lock-guarded `HubState` so HTTPS/RTMPS/UDP-RTP servers can share live streams.
+	pub fun SharedState(self) -> ^sync.RwLock[HubState] {
+		self.state
 	}
 
 	pub fun Stop(var self) {
@@ -401,6 +409,62 @@ fun HandleHttpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
 	if isLivePath {
 		let rest = String.FromBytes(path.Bytes()[6..path.Bytes().Len()])
 		let rb = rest.Bytes()
+		// Playable HLS MPEG-TS routes: `/live/<id>/index.m3u8` and `/live/<id>/seg_<seq>.ts`
+		if let .Some(slashIdx) = rest.IndexOf("/") {
+			let sid = String.FromBytes(rb[0..slashIdx])
+			let leaf = String.FromBytes(rb[slashIdx + 1..rb.Len()])
+			// Reject nested slashes, traversal, or illegal stream IDs strictly.
+			if ValidateStreamId(sid).IsErr() || leaf.Contains("/") || leaf.Contains("\\") || leaf.Contains("..") {
+				WriteHttpResponse(var conn, "400 Bad Request", "text/plain", "invalid live segment path".Bytes(), "")
+				return
+			}
+			if leaf == "index.m3u8" {
+				let maybePlay = state.WithRead[?String]((st: ^HubState) => {
+					let idx = st.registry.FindIndex(sid)
+					if idx < 0 {
+						return Option[String].None
+					}
+					Option[String].Some(st.registry.streams[idx].RenderHlsTsPlaylist())
+				})
+				match maybePlay {
+					.Some(m3u8) => WriteHttpResponse(
+						var conn,
+						"200 OK",
+						"application/vnd.apple.mpegurl",
+						m3u8.Bytes(),
+						"",
+					)
+					.None => WriteHttpResponse(var conn, "404 Not Found", "text/plain", "stream not found".Bytes(), "")
+				}
+				return
+			}
+			match ValidateTsSegmentFileName(leaf) {
+				.Some(seq) => {
+					let maybeTs = state.WithRead[?List[U8]]((st: ^HubState) => {
+						let idx = st.registry.FindIndex(sid)
+						if idx < 0 {
+							return Option[List[U8]].None
+						}
+						st.registry.streams[idx].GetTsSegment(seq)
+					})
+					match maybeTs {
+						.Some(tsData) => WriteHttpResponse(var conn, "200 OK", "video/mp2t", tsData.AsSlice(), "")
+						.None => WriteHttpResponse(
+							var conn,
+							"404 Not Found",
+							"text/plain",
+							"segment not found".Bytes(),
+							"",
+						)
+					}
+					return
+				}
+				.None => {
+					WriteHttpResponse(var conn, "400 Bad Request", "text/plain", "invalid segment filename".Bytes(), "")
+					return
+				}
+			}
+		}
 		if rb.Len() > 4 && String.FromBytes(rb[rb.Len() - 4..rb.Len()]) == ".flv" {
 			let sid = String.FromBytes(rb[0..rb.Len() - 4])
 			let maybeFlv = state.WithRead[?List[U8]]((st: ^HubState) => {

@@ -1,0 +1,146 @@
+//! Embedded `smart-mqtt` Broker integration for IoT Modbus/TSDB telemetry, alarm publishing,
+//! and southbound control-command subscription loopback.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import mqtt
+import smart_mqtt
+import std.strings
+import std.sync
+
+/// Maximum retained control commands recorded from MQTT clients.
+pub const MAX_MQTT_CONTROL_LOG: I64 = 256
+
+/// Control command received from an MQTT client on `iot/<device>/cmd` (or any subscribed topic).
+pub struct MqttControlCommand {
+	pub clientId: String
+	pub topic: String
+	pub payload: String
+}
+
+/// Embedded `smart-mqtt` Broker bridge uniting `IotGateway` Modbus/TSDB telemetry & GOP-linked
+/// alarms with real MQTT 3.1.1 / 5.0 Pub/Sub clients.
+pub struct IotMqttHub {
+	pub broker: smart_mqtt.Broker
+	commands: ^sync.RwLock[List[MqttControlCommand]]
+}
+
+def IotMqttHub {
+	/// Constructs an embedded `smart-mqtt` broker listening on `listenAddr` (e.g. `"127.0.0.1:0"`).
+	pub fun New(listenAddr: String) -> IotMqttHub ! HubError {
+		let opts = smart_mqtt.BrokerOptions{
+			listenAddr: listenAddr
+			allowAnonymous: true
+			maxClients: 256
+			maxPacketBytes: 65536
+		}
+		match opts.Validate() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(NewHubError(.InvalidConfig, e.ToString()))
+		}
+		let cmdLog = box sync.RwLock[List[MqttControlCommand]].New(List[MqttControlCommand].New())
+		let logRef = cmdLog
+		let broker = smart_mqtt.Broker.New(opts).OnPublish((ci: smart_mqtt.ClientInfo, pkt: mqtt.PublishPacket) => {
+			if pkt.topic.StartsWith("iot/") && pkt.topic.EndsWith("/cmd") {
+				let payStr = String.FromBytes(pkt.payload.AsSlice())
+				_ = logRef.WithWrite((list: ^List[MqttControlCommand]) => {
+					if (*list).Len() >= MAX_MQTT_CONTROL_LOG {
+						let shifted = List[MqttControlCommand].WithCapacity(MAX_MQTT_CONTROL_LOG)
+						var i: I64 = 1
+						for i < (*list).Len() {
+							shifted.Push((*list)[i])
+							i += 1
+						}
+						*list = shifted
+					}
+					(*list).Push(MqttControlCommand{ clientId: ci.clientId; topic: pkt.topic; payload: payStr })
+					0
+				})
+			}
+		})
+		.Ok(IotMqttHub{ broker: broker; commands: cmdLog })
+	}
+
+	/// Starts the embedded `smart-mqtt` TCP listener and returns the bound port.
+	pub fun Start(var self) -> U16 ! HubError {
+		match self.broker.Start() {
+			.Ok(_) => .Ok(self.broker.BoundPort())
+			.Err(e) => .Err(NewHubError(.ServerError, "smart-mqtt start failed: " + e.ToString()))
+		}
+	}
+
+	/// Gracefully stops the embedded `smart-mqtt` broker.
+	pub fun Stop(var self) {
+		self.broker.Stop()
+	}
+
+	pub fun BoundPort(self) -> U16 {
+		self.broker.BoundPort()
+	}
+
+	pub fun Stats(self) -> smart_mqtt.BrokerStats {
+		self.broker.Stats()
+	}
+
+	/// Publishes an IoT sensor reading JSON payload to `iot/<deviceId>/telemetry`.
+	pub fun PublishTelemetry(self, deviceId: String, value: F64, tsMs: I64) -> Unit ! HubError {
+		try ValidateStreamId(deviceId)
+		let topic = "iot/" + deviceId + "/telemetry"
+		let json = #"{"device":""# + EscapeJsonString(deviceId) + #"","value":"# + value.ToString() +
+			#","tsMs":"# + tsMs.ToString() + "}"
+		let pay = List[U8].WithCapacity(json.Bytes().Len())
+		pay.AppendSlice(json.Bytes())
+		match self.broker.PublishLocal(topic, pay, false) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(NewHubError(.IotFailed, "mqtt telemetry publish failed: " + e.ToString()))
+		}
+	}
+
+	/// Publishes an IoT threshold alarm (with linked GOP keyframe snapshot metadata) to `iot/<sensorId>/alarm`.
+	pub fun PublishAlarm(self, alarm: AlarmEvent) -> Unit ! HubError {
+		try ValidateStreamId(alarm.sensorId)
+		let topic = "iot/" + alarm.sensorId + "/alarm"
+		let json = #"{"sensor":""# + EscapeJsonString(alarm.sensorId) + #"","value":"# +
+			alarm.value.ToString() + #","threshold":"# + alarm.threshold.ToString() +
+			#","stream":""# + EscapeJsonString(alarm.linkedStreamId) + #"","snapshotBytes":"# +
+			alarm.snapshotBytes.ToString() + #","snapshotHash":"# +
+			alarm.snapshotHash64.ToString() + "}"
+		let pay = List[U8].WithCapacity(json.Bytes().Len())
+		pay.AppendSlice(json.Bytes())
+		match self.broker.PublishLocal(topic, pay, true) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(NewHubError(.IotFailed, "mqtt alarm publish failed: " + e.ToString()))
+		}
+	}
+
+	/// Decodes Modbus RTU via `iot`, records into `tsdb-ring`, publishes telemetry to MQTT,
+	/// and publishes an alarm message to `iot/<sensor>/alarm` whenever the threshold is breached.
+	pub fun IngestModbusAndPublish(
+		self,
+		var iot: IotGateway,
+		unitId: U8,
+		tsMs: I64,
+		rtuFrame: Slice[U8],
+		scale: F64,
+		registry: StreamRegistry,
+	) -> F64 ! HubError {
+		let prevAlarms = iot.alarms.Len()
+		let val = try iot.IngestModbusRtu(unitId, tsMs, rtuFrame, scale, registry)
+		let devId = "modbus-u" + (unitId as I64).ToString()
+		try self.PublishTelemetry(devId, val, tsMs)
+		if iot.alarms.Len() > prevAlarms {
+			let latest = iot.alarms[iot.alarms.Len() - 1]
+			try self.PublishAlarm(latest)
+		}
+		.Ok(val)
+	}
+
+	/// Returns a snapshot of received MQTT control commands on `iot/+/cmd`.
+	pub fun ReceivedCommands(self) -> List[MqttControlCommand] {
+		self.commands.WithRead((list: ^List[MqttControlCommand]) => {
+			let copy = List[MqttControlCommand].WithCapacity((*list).Len())
+			copy.AppendAll(*list)
+			copy
+		})
+	}
+}

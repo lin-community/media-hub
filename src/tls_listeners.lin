@@ -1,0 +1,548 @@
+//! Native TLS 1.3 (+ optional mTLS) HTTPS & RTMPS socket listeners backed by `lin-community/tls`.
+//!
+//! Strictly validates PEM credentials and `requireClientAuth => clientRootCaPem` fail-closed,
+//! supports zero-downtime certificate hot-swap, and serves HTTP-FLV / playable HLS `.ts` /
+//! LL-HLS / MJPEG / WebStudio over HTTPS and RTMP 1.0 ingest over RTMPS.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import rtsp
+import std.net
+import std.strings
+import std.sync
+import std.time
+import tls
+
+/// Validated TLS 1.3 (+ optional mTLS) credential configuration for `HubHttpsServer` and `HubRtmpsServer`.
+pub struct HubTlsConfig {
+	pub certPem: String
+	pub keyPem: String
+	pub requireClientAuth: Bool = false
+	pub clientRootCaPem: String = ""
+	pub alpnProtocols: List[String] = ["http/1.1"]
+}
+
+def HubTlsConfig {
+	/// Parses and strictly validates PEM cert/key + optional mTLS client CA bundle (fail-closed).
+	pub fun BuildTlsServerConfig(self) -> tls.TlsServerConfig ! HubError {
+		if self.certPem.Len() == 0 || self.keyPem.Len() == 0 {
+			return .Err(NewHubError(.InvalidConfig, "iot-media-hub: TLS certPem and keyPem must both be configured"))
+		}
+		var srvCfg = match tls.TlsServerConfig.FromEd25519Pem(self.certPem, self.keyPem) {
+			.Ok(c) => c
+			.Err(e) => return .Err(NewHubError(.InvalidConfig, "iot-media-hub: invalid TLS PEM: " + e))
+		}
+		if self.requireClientAuth {
+			if self.clientRootCaPem.Len() == 0 {
+				return .Err(NewHubError(.InvalidConfig, "iot-media-hub: requireClientAuth requires clientRootCaPem"))
+			}
+			let cas = match tls.ParseX509PemBundle(self.clientRootCaPem) {
+				.Ok(cs) => cs
+				.Err(e) => return .Err(NewHubError(.InvalidConfig, "iot-media-hub: invalid clientRootCaPem: " + e))
+			}
+			if cas.Len() == 0 {
+				return .Err(NewHubError(.InvalidConfig, "iot-media-hub: clientRootCaPem contains no certificates"))
+			}
+			srvCfg.requireClientAuth = true
+			srvCfg.clientRootCaPem = self.clientRootCaPem
+		}
+		srvCfg.alpnProtocols = self.alpnProtocols
+		.Ok(srvCfg)
+	}
+}
+
+/// Native TLS 1.3 (+ optional mTLS) HTTPS server serving HTTP-FLV, playable HLS `.ts`, LL-HLS,
+/// MJPEG, WebStudio, Danmaku, and IoT Telemetry endpoints.
+pub struct HubHttpsServer {
+	pub listenAddr: String
+	listener: net.TcpListener
+	stopped: ^atomic.Bool
+	tlsCfgLock: ^sync.RwLock[tls.TlsServerConfig]
+	state: ^sync.RwLock[HubState]
+}
+
+def HubHttpsServer {
+	/// Binds and starts a concurrent HTTPS (TLS 1.3 + optional mTLS) listener sharing `state`.
+	pub fun Start(
+		listenAddr: String,
+		tlsCfg: HubTlsConfig,
+		state: ^sync.RwLock[HubState],
+	) -> HubHttpsServer ! HubError {
+		let builtCfg = try tlsCfg.BuildTlsServerConfig()
+		let ln = try BindTcpAddr(listenAddr)
+		let boundAddr = match ln.LocalAddr() {
+			.Ok(a) => a.ToString()
+			.Err(_) => listenAddr
+		}
+		let stopped = box atomic.Bool.New(false)
+		let cfgLock = box sync.RwLock[tls.TlsServerConfig].New(builtCfg)
+		let srv = HubHttpsServer{
+			listenAddr: boundAddr
+			listener: ln
+			stopped: stopped
+			tlsCfgLock: cfgLock
+			state: state
+		}
+		let lRef = ln
+		let sRef = stopped
+		let cRef = cfgLock
+		let stRef = state
+		_ = spawn {
+			for !sRef.Load() {
+				match lRef.Accept() {
+					.Ok(tcp) => {
+						if sRef.Load() {
+							var tc = tcp
+							tc.Close()
+							break
+						}
+						let activeCfg = cRef.WithRead((c: ^tls.TlsServerConfig) => *c)
+						let st = stRef
+						_ = spawn { HandleHttpsConn(tcp, activeCfg, st) }
+					}
+					.Err(_) => {
+						if sRef.Load() {
+							break
+						}
+						time.SleepMillis(5)
+					}
+				}
+			}
+		}
+		.Ok(srv)
+	}
+
+	/// Atomically validates and hot-swaps the active TLS 1.3 server certificate without downtime.
+	pub fun SwapCert(self, nextCfg: HubTlsConfig) -> Unit ! HubError {
+		let built = try nextCfg.BuildTlsServerConfig()
+		_ = self.tlsCfgLock.WithWrite((c: ^tls.TlsServerConfig) => {
+			*c = built
+			0
+		})
+		.Ok(.())
+	}
+
+	pub fun Stop(var self) {
+		self.stopped.Store(true)
+		self.listener.Close()
+	}
+}
+
+fun WriteHttpsResponse(var stream: tls.TlsStream, status: String, contentType: String, body: Slice[U8]) {
+	let sb = StringBuilder.WithCapacity(512)
+	sb.Append("HTTP/1.1 ")
+	sb.Append(status)
+	sb.Append("\r\nContent-Type: ")
+	sb.Append(contentType)
+	sb.Append("\r\nContent-Length: ")
+	sb.AppendI64(body.Len())
+	sb.Append("\r\nStrict-Transport-Security: max-age=31536000; includeSubDomains\r\nConnection: close\r\n")
+	let secHdrs = StudioSecurityHeaders()
+	var i: I64 = 0
+	for i < secHdrs.Len() {
+		sb.Append(secHdrs[i].0)
+		sb.Append(": ")
+		sb.Append(secHdrs[i].1)
+		sb.Append("\r\n")
+		i += 1
+	}
+	sb.Append("\r\n")
+	let headStr = sb.Build()
+	let wire = List[U8].WithCapacity(headStr.Bytes().Len() + body.Len())
+	wire.AppendSlice(headStr.Bytes())
+	if body.Len() > 0 {
+		wire.AppendSlice(body)
+	}
+	_ = stream.WriteAll(wire)
+}
+
+fun HandleHttpsConn(tcp0: net.TcpStream, srvCfg: tls.TlsServerConfig, state: ^sync.RwLock[HubState]) {
+	var stream = match tls.TlsServer.Accept(tcp0, srvCfg) {
+		.Ok(s) => s
+		.Err(_) => {
+			var tc = tcp0
+			tc.Close()
+			return
+		}
+	}
+	defer stream.Close()
+	stream.SetReadTimeout(time.Duration.FromMillis(10000))
+	stream.SetWriteTimeout(time.Duration.FromMillis(10000))
+
+	let reqBuf = List[U8].WithCapacity(4096)
+	var hdrEnd: I64 = -1
+	for reqBuf.Len() < MAX_HTTP_REQ_BYTES {
+		match stream.Read(4096) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 {
+					break
+				}
+				reqBuf.AppendSlice(chunk.AsSlice())
+				hdrEnd = FindCrlf2(reqBuf.AsSlice())
+				if hdrEnd >= 0 {
+					break
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	if hdrEnd < 0 {
+		WriteHttpsResponse(var stream, "400 Bad Request", "text/plain", "bad request".Bytes())
+		return
+	}
+	let hdrText = String.FromBytes(reqBuf.AsSlice()[0..hdrEnd])
+	let lines = hdrText.Split("\r\n")
+	if lines.Len() == 0 {
+		WriteHttpsResponse(var stream, "400 Bad Request", "text/plain", "empty request".Bytes())
+		return
+	}
+	let reqToks = lines[0].Split(" ")
+	if reqToks.Len() < 2 {
+		WriteHttpsResponse(var stream, "400 Bad Request", "text/plain", "malformed request line".Bytes())
+		return
+	}
+	let fullPath = reqToks[1]
+	let path = match fullPath.IndexOf("?") {
+		.Some(q) => String.FromBytes(fullPath.Bytes()[0..q])
+		.None => fullPath
+	}
+
+	if path == "/healthz" {
+		WriteHttpsResponse(var stream, "200 OK", "application/json", #"{"status":"ok","tls":true}"#.Bytes())
+		return
+	}
+
+	if path.StartsWith("/live/") {
+		let rest = String.FromBytes(path.Bytes()[6..path.Bytes().Len()])
+		let rb = rest.Bytes()
+		if let .Some(slashIdx) = rest.IndexOf("/") {
+			let sid = String.FromBytes(rb[0..slashIdx])
+			let leaf = String.FromBytes(rb[slashIdx + 1..rb.Len()])
+			if ValidateStreamId(sid).IsErr() || leaf.Contains("/") || leaf.Contains("\\") || leaf.Contains("..") {
+				WriteHttpsResponse(var stream, "400 Bad Request", "text/plain", "invalid live segment path".Bytes())
+				return
+			}
+			if leaf == "index.m3u8" {
+				let maybePlay = state.WithRead[?String]((st: ^HubState) => {
+					let idx = st.registry.FindIndex(sid)
+					if idx < 0 {
+						return Option[String].None
+					}
+					Option[String].Some(st.registry.streams[idx].RenderHlsTsPlaylist())
+				})
+				match maybePlay {
+					.Some(m3u8) => WriteHttpsResponse(
+						var stream,
+						"200 OK",
+						"application/vnd.apple.mpegurl",
+						m3u8.Bytes(),
+					)
+					.None => WriteHttpsResponse(var stream, "404 Not Found", "text/plain", "stream not found".Bytes())
+				}
+				return
+			}
+			match ValidateTsSegmentFileName(leaf) {
+				.Some(seq) => {
+					let maybeTs = state.WithRead[?List[U8]]((st: ^HubState) => {
+						let idx = st.registry.FindIndex(sid)
+						if idx < 0 {
+							return Option[List[U8]].None
+						}
+						st.registry.streams[idx].GetTsSegment(seq)
+					})
+					match maybeTs {
+						.Some(tsData) => WriteHttpsResponse(var stream, "200 OK", "video/mp2t", tsData.AsSlice())
+						.None => WriteHttpsResponse(
+							var stream,
+							"404 Not Found",
+							"text/plain",
+							"segment not found".Bytes(),
+						)
+					}
+					return
+				}
+				.None => {
+					WriteHttpsResponse(var stream, "400 Bad Request", "text/plain", "invalid segment filename".Bytes())
+					return
+				}
+			}
+		}
+		if rb.Len() > 4 && String.FromBytes(rb[rb.Len() - 4..rb.Len()]) == ".flv" {
+			let sid = String.FromBytes(rb[0..rb.Len() - 4])
+			match ValidateStreamId(sid) {
+				.Ok(_) => {}
+				.Err(_) => {
+					WriteHttpsResponse(var stream, "400 Bad Request", "text/plain", "invalid stream id".Bytes())
+					return
+				}
+			}
+			let maybeFlv = state.WithRead[?List[U8]]((st: ^HubState) => {
+				let idx = st.registry.FindIndex(sid)
+				if idx < 0 {
+					return Option[List[U8]].None
+				}
+				match st.registry.streams[idx].BuildInstantStartFlv() {
+					.Ok(b) => Option[List[U8]].Some(b)
+					.Err(_) => Option[List[U8]].None
+				}
+			})
+			match maybeFlv {
+				.Some(flvOut) => WriteHttpsResponse(var stream, "200 OK", "video/x-flv", flvOut.AsSlice())
+				.None => WriteHttpsResponse(var stream, "404 Not Found", "text/plain", "stream not found".Bytes())
+			}
+			return
+		}
+		if rb.Len() > 5 && String.FromBytes(rb[rb.Len() - 5..rb.Len()]) == ".m3u8" {
+			let sid = String.FromBytes(rb[0..rb.Len() - 5])
+			match ValidateStreamId(sid) {
+				.Ok(_) => {}
+				.Err(_) => {
+					WriteHttpsResponse(var stream, "400 Bad Request", "text/plain", "invalid stream id".Bytes())
+					return
+				}
+			}
+			let maybeM3u8 = state.WithRead[?String]((st: ^HubState) => {
+				let idx = st.registry.FindIndex(sid)
+				if idx < 0 {
+					return Option[String].None
+				}
+				Option[String].Some(st.registry.streams[idx].RenderLlHlsPlaylist())
+			})
+			match maybeM3u8 {
+				.Some(m3u8) => WriteHttpsResponse(var stream, "200 OK", "application/vnd.apple.mpegurl", m3u8.Bytes())
+				.None => WriteHttpsResponse(var stream, "404 Not Found", "text/plain", "stream not found".Bytes())
+			}
+			return
+		}
+	}
+
+	WriteHttpsResponse(var stream, "404 Not Found", "text/plain", "not found".Bytes())
+}
+
+// --- Native TLS 1.3 RTMPS Server ---
+
+/// Native TLS 1.3 (+ optional mTLS) RTMPS ingest listener terminating encrypted RTMP 1.0 streams
+/// directly into `HubState.registry`.
+pub struct HubRtmpsServer {
+	pub listenAddr: String
+	listener: net.TcpListener
+	stopped: ^atomic.Bool
+	tlsCfgLock: ^sync.RwLock[tls.TlsServerConfig]
+	state: ^sync.RwLock[HubState]
+}
+
+def HubRtmpsServer {
+	pub fun Start(
+		listenAddr: String,
+		tlsCfg: HubTlsConfig,
+		state: ^sync.RwLock[HubState],
+	) -> HubRtmpsServer ! HubError {
+		let builtCfg = try tlsCfg.BuildTlsServerConfig()
+		let ln = try BindTcpAddr(listenAddr)
+		let boundAddr = match ln.LocalAddr() {
+			.Ok(a) => a.ToString()
+			.Err(_) => listenAddr
+		}
+		let stopped = box atomic.Bool.New(false)
+		let cfgLock = box sync.RwLock[tls.TlsServerConfig].New(builtCfg)
+		let srv = HubRtmpsServer{
+			listenAddr: boundAddr
+			listener: ln
+			stopped: stopped
+			tlsCfgLock: cfgLock
+			state: state
+		}
+		let lRef = ln
+		let sRef = stopped
+		let cRef = cfgLock
+		let stRef = state
+		_ = spawn {
+			for !sRef.Load() {
+				match lRef.Accept() {
+					.Ok(tcp) => {
+						if sRef.Load() {
+							var tc = tcp
+							tc.Close()
+							break
+						}
+						let activeCfg = cRef.WithRead((c: ^tls.TlsServerConfig) => *c)
+						let st = stRef
+						_ = spawn { HandleRtmpsConn(tcp, activeCfg, st) }
+					}
+					.Err(_) => {
+						if sRef.Load() {
+							break
+						}
+						time.SleepMillis(5)
+					}
+				}
+			}
+		}
+		.Ok(srv)
+	}
+
+	pub fun Stop(var self) {
+		self.stopped.Store(true)
+		self.listener.Close()
+	}
+}
+
+fun ReadExactTls(var stream: tls.TlsStream, need: I64, dst: List[U8]) -> Bool {
+	dst.Clear()
+	for dst.Len() < need {
+		let rem = need - dst.Len()
+		let want = if rem > 4096 { 4096 } else { rem }
+		match stream.Read(want) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 {
+					return false
+				}
+				dst.AppendSlice(chunk.AsSlice())
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun SendRtmpsResultCmd(var stream: tls.TlsStream, txId: F64, code: String) {
+	let body = List[U8].New()
+	_ = rtsp.EncodeAmf0(.StringVal("_result"), body)
+	_ = rtsp.EncodeAmf0(.Number(txId), body)
+	_ = rtsp.EncodeAmf0(.Null, body)
+	let info = List[rtsp.Amf0Prop].New()
+	info.Push(rtsp.Amf0Prop{ key: "code"; value: .StringVal(code) })
+	_ = rtsp.EncodeAmf0(.Object(info), body)
+	match rtsp.MuxRtmpMessage(3u32, 0u32, rtsp.RTMP_MSG_CMD_AMF0, 0u32, body.AsSlice(), 4096) {
+		.Ok(wire) => _ = stream.WriteAll(wire)
+		.Err(_) => {}
+	}
+}
+
+fun HandleRtmpsConn(tcp0: net.TcpStream, srvCfg: tls.TlsServerConfig, state: ^sync.RwLock[HubState]) {
+	var stream = match tls.TlsServer.Accept(tcp0, srvCfg) {
+		.Ok(s) => s
+		.Err(_) => {
+			var tc = tcp0
+			tc.Close()
+			return
+		}
+	}
+	defer stream.Close()
+	stream.SetReadTimeout(time.Duration.FromMillis(10000))
+	stream.SetWriteTimeout(time.Duration.FromMillis(10000))
+
+	var hs = rtsp.RtmpServerHandshake.New()
+	let c0c1 = List[U8].WithCapacity(1 + rtsp.RTMP_HANDSHAKE_LEN)
+	if !ReadExactTls(var stream, 1 + rtsp.RTMP_HANDSHAKE_LEN, c0c1) {
+		return
+	}
+	let s0s1s2 = match hs.ProcessC0C1(c0c1.AsSlice(), 0u32, 0x2026u32) {
+		.Ok(b) => b
+		.Err(_) => return
+	}
+	if stream.WriteAll(s0s1s2).IsErr() {
+		return
+	}
+	let c2 = List[U8].WithCapacity(rtsp.RTMP_HANDSHAKE_LEN)
+	if !ReadExactTls(var stream, rtsp.RTMP_HANDSHAKE_LEN, c2) {
+		return
+	}
+	if hs.ProcessC2(c2.AsSlice()).IsErr() {
+		return
+	}
+
+	var demux = rtsp.RtmpChunkDemuxer.New()
+	let rxBuf = List[U8].WithCapacity(8192)
+	var streamKey = "demo"
+	let msgs = List[rtsp.RtmpMessage].New()
+
+	for rxBuf.Len() < MAX_RTMP_INGEST_BYTES {
+		match stream.Read(4096) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 {
+					break
+				}
+				rxBuf.AppendSlice(chunk.AsSlice())
+				msgs.Clear()
+				let consumed = match demux.FeedInto(rxBuf.AsSlice(), msgs) {
+					.Ok(c) => c
+					.Err(_) => break
+				}
+				if consumed > 0 {
+					let rem = rxBuf.Len() - consumed
+					if rem > 0 {
+						let rest = List[U8].WithCapacity(rem)
+						rest.AppendSlice(rxBuf.AsSlice()[consumed..rxBuf.Len()])
+						rxBuf.Clear()
+						rxBuf.AppendSlice(rest.AsSlice())
+					} else {
+						rxBuf.Clear()
+					}
+				}
+				var mi: I64 = 0
+				for mi < msgs.Len() {
+					let m = msgs[mi]
+					if m.msgType == rtsp.RTMP_MSG_CMD_AMF0 {
+						if let .Ok(rCmd) = rtsp.DecodeAmf0(m.payload.AsSlice(), 0) {
+							if let .StringVal(cmdName) = rCmd.value {
+								var txId = 1.0
+								if let .Ok(rTx) = rtsp.DecodeAmf0(m.payload.AsSlice(), rCmd.nextOffset) {
+									if let .Number(v) = rTx.value {
+										txId = v
+									}
+									if cmdName == "connect" {
+										SendRtmpsResultCmd(var stream, txId, "NetConnection.Connect.Success")
+									} else if cmdName == "createStream" {
+										let respBody = List[U8].New()
+										_ = rtsp.EncodeAmf0(.StringVal("_result"), respBody)
+										_ = rtsp.EncodeAmf0(.Number(txId), respBody)
+										_ = rtsp.EncodeAmf0(.Null, respBody)
+										_ = rtsp.EncodeAmf0(.Number(1.0), respBody)
+										if let .Ok(w) = rtsp.MuxRtmpMessage(
+											3u32,
+											0u32,
+											rtsp.RTMP_MSG_CMD_AMF0,
+											0u32,
+											respBody.AsSlice(),
+											demux.chunkSize,
+										) {
+											_ = stream.WriteAll(w)
+										}
+									} else if cmdName == "publish" {
+										if let .Ok(rObj) = rtsp.DecodeAmf0(m.payload.AsSlice(), rTx.nextOffset) {
+											if let .Ok(rKey) = rtsp.DecodeAmf0(m.payload.AsSlice(), rObj.nextOffset) {
+												if let .StringVal(sk) = rKey.value {
+													if ValidateStreamId(sk).IsOk() {
+														streamKey = sk
+													}
+												}
+											}
+										}
+										SendRtmpsResultCmd(var stream, 0.0, "NetStream.Publish.Start")
+									}
+								}
+							}
+						}
+					} else if m.msgType == rtsp.RTMP_MSG_VIDEO && m.payload.Len() > 0 {
+						let sk = streamKey
+						let ts = m.timestamp
+						let pay = m.payload
+						_ = state.WithWrite((st: ^HubState) => {
+							let pSl = pay.AsSlice()
+							if pSl.Len() >= 6 && (pSl[0] == 0x17u8 || pSl[0] == 0x27u8) && pSl[1] == 0x01u8 {
+								_ = st.registry.PublishNalu(sk, ts, pSl[5..pSl.Len()])
+							} else {
+								_ = st.registry.PublishNalu(sk, ts, pSl)
+							}
+							0
+						})
+					}
+					mi += 1
+				}
+			}
+			.Err(_) => break
+		}
+	}
+}
