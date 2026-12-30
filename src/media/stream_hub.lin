@@ -447,43 +447,50 @@ def LiveStream {
 	/// Appends a complete instant-start HTTP-FLV stream directly into reusable `out` using bulk `AppendSlice`.
 	pub fun BuildInstantStartFlvToList(self, out: List[U8]) -> I64 ! core.HubError {
 		out.Clear()
-		let hdr: Array[U8, 13] = Array.Zero()
-		_ = match rtsp.WriteFlvHeaderInto(true, true, hdr.AsSlice()) {
-			.Ok(n) => n
-			.Err(e) => return .Err(core.NewHubError(.InvalidPacket, e.message))
-		}
-		out.AppendSlice(hdr.AsSlice())
+		let flvHdr: Array[U8, 13] = [
+			0x46u8, 0x4Cu8, 0x56u8, 0x01u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x09u8, 0x00u8, 0x00u8,
+			0x00u8, 0x00u8,
+		]
+		out.AppendSlice(flvHdr.AsSlice())
 		let sps = self.gop.Sps()
 		let pps = self.gop.Pps()
+		var tagHdr: Array[U8, 18] = Array.Zero()
+		let tagHdrSl = tagHdr.AsSlice()
+		var prevSizeBuf: Array[U8, 4] = Array.Zero()
+		let prevSizeSl = prevSizeBuf.AsSlice()
 		if sps.Len() > 0 && pps.Len() > 0 {
-			let payLen = 5 + 2 + sps.Len() + 2 + pps.Len()
+			let spsLen = sps.Len()
+			let ppsLen = pps.Len()
+			let payLen = 5 + 2 + spsLen + 2 + ppsLen
 			let tagSize = 11 + payLen
-			out.Push(rtsp.FLV_TAG_VIDEO)
-			out.Push(((payLen >> 16) & 0xFF) as U8)
-			out.Push(((payLen >> 8) & 0xFF) as U8)
-			out.Push((payLen & 0xFF) as U8)
-			out.Push(0u8)
-			out.Push(0u8)
-			out.Push(0u8)
-			out.Push(0u8)
-			out.Push(0u8)
-			out.Push(0u8)
-			out.Push(0u8)
-			out.Push(0x17u8)
-			out.Push(0x00u8)
-			out.Push(0x00u8)
-			out.Push(0x00u8)
-			out.Push(0x00u8)
-			out.Push(((sps.Len() >> 8) & 0xFF) as U8)
-			out.Push((sps.Len() & 0xFF) as U8)
+			tagHdrSl[0] = rtsp.FLV_TAG_VIDEO
+			tagHdrSl[1] = ((payLen >> 16) & 0xFF) as U8
+			tagHdrSl[2] = ((payLen >> 8) & 0xFF) as U8
+			tagHdrSl[3] = (payLen & 0xFF) as U8
+			tagHdrSl[4] = 0u8
+			tagHdrSl[5] = 0u8
+			tagHdrSl[6] = 0u8
+			tagHdrSl[7] = 0u8
+			tagHdrSl[8] = 0u8
+			tagHdrSl[9] = 0u8
+			tagHdrSl[10] = 0u8
+			tagHdrSl[11] = 0x17u8
+			tagHdrSl[12] = 0x00u8
+			tagHdrSl[13] = 0x00u8
+			tagHdrSl[14] = 0x00u8
+			tagHdrSl[15] = 0x00u8
+			tagHdrSl[16] = ((spsLen >> 8) & 0xFF) as U8
+			tagHdrSl[17] = (spsLen & 0xFF) as U8
+			out.AppendSlice(tagHdrSl)
 			out.AppendSlice(sps)
-			out.Push(((pps.Len() >> 8) & 0xFF) as U8)
-			out.Push((pps.Len() & 0xFF) as U8)
+			let ppsLenBuf: Array[U8, 2] = [((ppsLen >> 8) & 0xFF) as U8, (ppsLen & 0xFF) as U8]
+			out.AppendSlice(ppsLenBuf.AsSlice())
 			out.AppendSlice(pps)
-			out.Push(((tagSize >> 24) & 0xFF) as U8)
-			out.Push(((tagSize >> 16) & 0xFF) as U8)
-			out.Push(((tagSize >> 8) & 0xFF) as U8)
-			out.Push((tagSize & 0xFF) as U8)
+			prevSizeSl[0] = ((tagSize >> 24) & 0xFF) as U8
+			prevSizeSl[1] = ((tagSize >> 16) & 0xFF) as U8
+			prevSizeSl[2] = ((tagSize >> 8) & 0xFF) as U8
+			prevSizeSl[3] = (tagSize & 0xFF) as U8
+			out.AppendSlice(prevSizeSl)
 		}
 		let frames = self.gop.Frames()
 		var i: I64 = 0
@@ -492,27 +499,29 @@ def LiveStream {
 			let fSl = f.data.AsSlice()
 			let payLen = 5 + fSl.Len()
 			let tagSize = 11 + payLen
-			out.Push(rtsp.FLV_TAG_VIDEO)
-			out.Push(((payLen >> 16) & 0xFF) as U8)
-			out.Push(((payLen >> 8) & 0xFF) as U8)
-			out.Push((payLen & 0xFF) as U8)
-			out.Push(((f.timestamp >> 16u32) & 0xFFu32) as U8)
-			out.Push(((f.timestamp >> 8u32) & 0xFFu32) as U8)
-			out.Push((f.timestamp & 0xFFu32) as U8)
-			out.Push(((f.timestamp >> 24u32) & 0xFFu32) as U8)
-			out.Push(0u8)
-			out.Push(0u8)
-			out.Push(0u8)
-			out.Push(if f.isKeyFrame { 0x17u8 } else { 0x27u8 })
-			out.Push(0x01u8)
-			out.Push(0x00u8)
-			out.Push(0x00u8)
-			out.Push(0x00u8)
+			tagHdrSl[0] = rtsp.FLV_TAG_VIDEO
+			tagHdrSl[1] = ((payLen >> 16) & 0xFF) as U8
+			tagHdrSl[2] = ((payLen >> 8) & 0xFF) as U8
+			tagHdrSl[3] = (payLen & 0xFF) as U8
+			tagHdrSl[4] = ((f.timestamp >> 16u32) & 0xFFu32) as U8
+			tagHdrSl[5] = ((f.timestamp >> 8u32) & 0xFFu32) as U8
+			tagHdrSl[6] = (f.timestamp & 0xFFu32) as U8
+			tagHdrSl[7] = ((f.timestamp >> 24u32) & 0xFFu32) as U8
+			tagHdrSl[8] = 0u8
+			tagHdrSl[9] = 0u8
+			tagHdrSl[10] = 0u8
+			tagHdrSl[11] = if f.isKeyFrame { 0x17u8 } else { 0x27u8 }
+			tagHdrSl[12] = 0x01u8
+			tagHdrSl[13] = 0x00u8
+			tagHdrSl[14] = 0x00u8
+			tagHdrSl[15] = 0x00u8
+			out.AppendSlice(tagHdrSl[0..16])
 			out.AppendSlice(fSl)
-			out.Push(((tagSize >> 24) & 0xFF) as U8)
-			out.Push(((tagSize >> 16) & 0xFF) as U8)
-			out.Push(((tagSize >> 8) & 0xFF) as U8)
-			out.Push((tagSize & 0xFF) as U8)
+			prevSizeSl[0] = ((tagSize >> 24) & 0xFF) as U8
+			prevSizeSl[1] = ((tagSize >> 16) & 0xFF) as U8
+			prevSizeSl[2] = ((tagSize >> 8) & 0xFF) as U8
+			prevSizeSl[3] = (tagSize & 0xFF) as U8
+			out.AppendSlice(prevSizeSl)
 			i += 1
 		}
 		.Ok(out.Len())

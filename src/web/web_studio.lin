@@ -83,24 +83,30 @@ pub fun SanitizeStudioSvg(rawSvg: String) -> String {
 	}
 }
 
-/// Renders an inline geometric vector icon from `lin-community/icons` and passes it through
-/// `svg.SanitizeSvg` for defense-in-depth XSS/SSRF safety.
-pub fun RenderStudioIconSvg(name: String, size: I64, color: String) -> String {
-	let iconSet = icons.DefaultIconSet.New()
+fun RenderIconFromSet(iconSet: icons.DefaultIconSet, name: String, size: I64, color: String) -> String {
 	match iconSet.ToSvg(name, size, color, 1.75) {
 		.Some(raw) => SanitizeStudioSvg(raw)
 		.None => ""
 	}
 }
 
+/// Renders an inline geometric vector icon from `lin-community/icons` and passes it through
+/// `svg.SanitizeSvg` for defense-in-depth XSS/SSRF safety.
+pub fun RenderStudioIconSvg(name: String, size: I64, color: String) -> String {
+	let iconSet = icons.DefaultIconSet.New()
+	RenderIconFromSet(iconSet, name, size, color)
+}
+
 /// Builds a sanitized geometric SVG brand emblem for the studio console header.
 fun RenderStudioBrandSvg(accent: String) -> String {
 	let safeAccent = icons.EscapeSvgAttr(accent)
-	let raw = #"<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 28 28" fill="none">"# +
-		#"<rect x="2" y="2" width="24" height="24" rx="6" stroke=""# + safeAccent +
-		#"" stroke-width="1.75"/>"# + #"<path d="M10 9l10 5-10 5V9z" stroke=""# + safeAccent +
-		#"" stroke-width="1.8" stroke-linejoin="round"/></svg>"#
-	SanitizeStudioSvg(raw)
+	let sb = StringBuilder.WithCapacity(220 + safeAccent.Len() * 2)
+	sb.Append(#"<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 28 28" fill="none"><rect x="2" y="2" width="24" height="24" rx="6" stroke=""#)
+	sb.Append(safeAccent)
+	sb.Append(#"" stroke-width="1.75"/><path d="M10 9l10 5-10 5V9z" stroke=""#)
+	sb.Append(safeAccent)
+	sb.Append(#"" stroke-width="1.8" stroke-linejoin="round"/></svg>"#)
+	SanitizeStudioSvg(sb.Build())
 }
 
 /// Renders a zero-CDN inline SVG chart summarizing live stream frame counts & GOP depth via `chart ^0.2.1`.
@@ -209,8 +215,7 @@ pub fun RenderStudioDashboardHtmlWithNonce(
 	alarms: Slice[iot.AlarmEvent],
 ) -> String {
 	let safeNonce = SanitizeStudioNonce(nonce)
-	let css = loom_ui.GenerateDualThemeCss() + loom_ui.GenerateBaseStylesCss() + StudioVisualCss()
-	let metrics = List[loom_ui.VNode].New()
+	let metrics = List[loom_ui.VNode].WithCapacity(4)
 	metrics.Push(loom_ui.MetricCard(loom_ui.MetricCardProps{
 		label: "Live Streams"
 		value: registry.StreamCount().ToString()
@@ -249,11 +254,11 @@ pub fun RenderStudioDashboardHtmlWithNonce(
 	}))
 
 	// Stream list (strictly VNode text-escaped)
-	let streamRows = List[loom_ui.VNode].New()
+	let streamRows = List[loom_ui.VNode].WithCapacity(registry.streams.Len())
 	var si: I64 = 0
 	for si < registry.streams.Len() {
 		let s = registry.streams[si]
-		let rowChildren = List[loom_ui.VNode].New()
+		let rowChildren = List[loom_ui.VNode].WithCapacity(6)
 		rowChildren.Push(loom_ui.Span("stream-id", s.id))
 		rowChildren.Push(loom_ui.Span("stream-stats", " frames=${s.totalFrames} gop=${s.gop.FrameCount()} subs=${s.SubscriberCount()}"))
 		rowChildren.Push(loom_ui.Link("/live/${s.id}.flv", "stream-link", " [HTTP-FLV]"))
@@ -265,9 +270,9 @@ pub fun RenderStudioDashboardHtmlWithNonce(
 	}
 
 	// Recent danmaku feed (VNode Txt auto-escapes HTML/XSS)
-	let dmRows = List[loom_ui.VNode].New()
 	let hist = danmaku.history
 	let startDm = if hist.Len() > 20 { hist.Len() - 20 } else { 0 }
+	let dmRows = List[loom_ui.VNode].WithCapacity(hist.Len() - startDm)
 	var di = startDm
 	for di < hist.Len() {
 		let m = hist[di]
@@ -276,7 +281,7 @@ pub fun RenderStudioDashboardHtmlWithNonce(
 	}
 
 	// Camera list
-	let camRows = List[loom_ui.VNode].New()
+	let camRows = List[loom_ui.VNode].WithCapacity(cameras.Len())
 	var ci: I64 = 0
 	for ci < cameras.Len() {
 		let c = cameras[ci]
@@ -284,7 +289,7 @@ pub fun RenderStudioDashboardHtmlWithNonce(
 		ci += 1
 	}
 
-	let mainVNodes = List[loom_ui.VNode].New()
+	let mainVNodes = List[loom_ui.VNode].WithCapacity(8)
 	mainVNodes.Push(loom_ui.El("h1", List[loom_ui.Attr].New(), [loom_ui.Txt("IoT Media Hub · Lin Cyan Studio v0.3")]))
 	mainVNodes.Push(loom_ui.Div("metrics-grid", metrics))
 	mainVNodes.Push(loom_ui.El("h2", List[loom_ui.Attr].New(), [loom_ui.Txt("Active Live Streams")]))
@@ -295,21 +300,24 @@ pub fun RenderStudioDashboardHtmlWithNonce(
 	mainVNodes.Push(loom_ui.Div("danmaku-panel", dmRows))
 
 	let accent = "#38BDF8"
+	let iconSet = icons.DefaultIconSet.New()
 	let brandSvg = RenderStudioBrandSvg(accent)
-	let videoIcon = RenderStudioIconSvg("video", 16, accent)
-	let cameraIcon = RenderStudioIconSvg("camera", 16, accent)
-	let radioIcon = RenderStudioIconSvg("radio", 16, accent)
-	let shieldIcon = RenderStudioIconSvg("shield-check", 16, accent)
-	let activityIcon = RenderStudioIconSvg("activity", 16, accent)
-	let thermIcon = RenderStudioIconSvg("thermometer", 16, accent)
+	let videoIcon = RenderIconFromSet(iconSet, "video", 16, accent)
+	let cameraIcon = RenderIconFromSet(iconSet, "camera", 16, accent)
+	let radioIcon = RenderIconFromSet(iconSet, "radio", 16, accent)
+	let shieldIcon = RenderIconFromSet(iconSet, "shield-check", 16, accent)
+	let activityIcon = RenderIconFromSet(iconSet, "activity", 16, accent)
+	let thermIcon = RenderIconFromSet(iconSet, "thermometer", 16, accent)
 	let streamChartSvg = RenderStreamTelemetryChartSvg(registry)
 	let iotChartSvg = RenderIotTelemetryChartSvg(summary, cameras, alarms)
 
-	var sb = StringBuilder.WithCapacity(streamChartSvg.Len() + iotChartSvg.Len() + 8192)
+	var sb = StringBuilder.WithCapacity(streamChartSvg.Len() + iotChartSvg.Len() + 12288)
 	sb.Append(#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>IoT Media Hub</title><style nonce=""#)
 	sb.Append(safeNonce)
 	sb.Append(#"">"#)
-	sb.Append(css)
+	sb.Append(loom_ui.GenerateDualThemeCss())
+	sb.Append(loom_ui.GenerateBaseStylesCss())
+	sb.Append(StudioVisualCss())
 	sb.Append(#"</style></head><body data-theme="dark">"#)
 	sb.Append(#"<div class="imh-bar">"#)
 	sb.Append(brandSvg)

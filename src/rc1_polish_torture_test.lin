@@ -7,7 +7,7 @@
 //! - Bounded subscriber fan-out backpressure (slow viewer drops frames; healthy viewers receive 100% without stall)
 //! - 8-coroutine concurrent fan-out `--race` stress test
 
-@file:When(BuildTarget.IS_TEST)
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 
 import core.atomic
 import gb28181

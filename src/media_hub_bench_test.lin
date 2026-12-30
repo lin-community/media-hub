@@ -101,6 +101,23 @@ fun BenchCoHostFec15PctLink(b: ^testing.Bench) {
 	}
 }
 
+fun MakeBenchRgba(w: I64, h: I64, phase: U8) -> List[U8] {
+	let out = List[U8].WithCapacity(w * h * 4)
+	var y: I64 = 0
+	for y < h {
+		var x: I64 = 0
+		for x < w {
+			out.Push((x * 7 + phase as I64 & 0xFF) as U8)
+			out.Push((y * 9 + phase as I64 & 0xFF) as U8)
+			out.Push(((x + y) * 5 & 0xFF) as U8)
+			out.Push(255u8)
+			x += 1
+		}
+		y += 1
+	}
+	out
+}
+
 @Bench
 fun BenchPlayerSyncAndRender(b: ^testing.Bench) {
 	let lrc = "[00:00.00]Live\n[00:01.00]Synced\n"
@@ -109,7 +126,7 @@ fun BenchPlayerSyncAndRender(b: ^testing.Bench) {
 		.Err(_) => panic "console init failed"
 	})
 	console.player.Play(0)
-	let rgba = MakeTestRgba(32, 32, 7u8)
+	let rgba = MakeBenchRgba(32, 32, 7u8)
 	let pkt = match EncodeRgbaToVp8Packet(32, 32, rgba.AsSlice(), 0) {
 		.Ok(p) => p
 		.Err(_) => panic "vp8 encode failed"
