@@ -10,10 +10,9 @@
 //! - `media_hub.ingest`: UDP RTP/RTCP receiver and `gb28181` SIP/SM3/Catalog/INVITE & MPEG-PS/RTP bridge
 //! - `media_hub.tls`: native TLS 1.3 (+mTLS) HTTPS and RTMPS listeners (`HAS_NET && HAS_THREADS`)
 //!
-//! WORKAROUND(lin): `Lin 0.22.0-rc.1` rejects `pub import media_hub.*` with `SEM031` because
-//! `package.name = "media-hub"` contains a hyphen while import paths use `media_hub`; using
-//! `0.22.0-rc.1` unified zero-wrapper `pub alias` (same `AliasMeta` canonical identity erasure)
-//! for types, constants, and functions eliminates all wrapper functions cleanly.
+//! WORKAROUND(lin): `SEM031` is fixed in `0.22.0-rc.2` (native `pub import media_hub.*` builds & passes
+//! 22/22 tests + `--race`), but `lin semver-check` currently reports 109 false `SV022` breaking
+//! errors when migrating `pub alias` -> `pub import`; keep `pub alias` until `semver-check` aligns.
 
 import media_hub.core as hub_core
 import media_hub.ingest

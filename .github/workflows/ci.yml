@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  LIN_VERSION: "0.22.0-rc.1"
+  LIN_VERSION: "0.22.0-rc.2"
 
 jobs:
   check:
@@ -64,6 +64,12 @@ jobs:
       - name: Run tests with race detector
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
+
+      - name: Static --no-libc build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          lin build --target x86_64-linux --no-libc --opt speed -o "${RUNNER_TEMP}/media-hub" ./cmd/media-hub
+          rm -f "${RUNNER_TEMP}/media-hub"
 
       - name: Pure-Lin boundary & SAFETY scan
         if: runner.os == 'Linux'
@@ -147,20 +153,13 @@ jobs:
           print("Pure-Lin boundary & SAFETY scan passed.")
           PY
 
-      - name: Source file size ratchet (<=600L + legacy non-regression)
+      - name: Hard source file size gate (<=600L)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           python3 - <<'PY'
           import pathlib, sys
-          ALLOWLIST = {
-              "src/ingest/gb28181.lin": 754,
-              "src/media/stream_hub.lin": 768,
-              "src/media_hub_test.lin": 1142,
-              "src/server/server.lin": 1048,
-              "src/v02_features_test.lin": 833,
-              "src/v03_phase_b_test.lin": 1237,
-          }
+          MAX_LINES = 600
           bad = []
           for p in sorted(pathlib.Path(".").rglob("*.lin")):
               parts = p.relative_to(".").parts
@@ -168,13 +167,12 @@ jobs:
                   continue
               rel = p.relative_to(".").as_posix()
               n = len(p.read_text(encoding="utf-8").splitlines())
-              limit = ALLOWLIST.get(rel, 600)
-              if n > limit:
-                  bad.append(f"{rel}: {n} > {limit}")
+              if n > MAX_LINES:
+                  bad.append(f"{rel}: {n} > {MAX_LINES}")
           if bad:
-              print("ERROR: .lin file line-limit regression:")
+              print("ERROR: .lin file exceeds hard 600L limit:")
               for b in bad:
                   print(" ", b)
               sys.exit(1)
-          print("Line-limit ratchet passed (no new >600L files, no legacy growth).")
+          print(f"Hard <= {MAX_LINES}L file-size gate passed.")
           PY

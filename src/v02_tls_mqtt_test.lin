@@ -1,0 +1,393 @@
+@file:When(BuildTarget.IS_TEST)
+
+import mqtt
+import rtsp
+import std.net
+import std.testing
+import std.time
+import tls
+import std.strings
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV02SmartMqttEmbeddedBrokerTelemetryAlarmAndCmd(t: ^testing.Test) {
+	// 1. Start real embedded smart-mqtt Broker on ephemeral loopback port
+	var mqttHub = match IotMqttHub.New("127.0.0.1:0") {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let mqttPort = match mqttHub.Start() {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer mqttHub.Stop()
+
+	// 2. Connect real mqtt.Client (MQTT 3.1.1) -> SUBSCRIBE "iot/#"
+	var mOpts = mqtt.Options.Default()
+	mOpts.host = "127.0.0.1"
+	mOpts.port = mqttPort as I64
+	mOpts.clientId = "hub-subscriber"
+	mOpts.protocol = .V311
+	mOpts.readTimeoutMs = 4000
+	mOpts.writeTimeoutMs = 4000
+	var cli = match mqtt.Client.ConnectWithOptions(mOpts) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("mqtt.Client connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer cli.Close()
+
+	match cli.Subscribe("iot/#", .AtMostOnce) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("mqtt Subscribe failed: " + e.ToString())
+			return
+		}
+	}
+
+	// 3. Ingest high-temp Modbus RTU (65.5 C > 50.0 C) -> triggers GOP snapshot + MQTT telemetry & alarm!
+	var reg = StreamRegistry.New()
+	let idr: Array[U8, 8] = [0x65u8, 0x88u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8]
+	t.Assert(reg.PublishNalu("demo", 33u32, idr.AsSlice()).IsOk())
+	var iot = match IotGateway.New(50.0, "demo") {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let hotModbus = BuildModbusRtuHoldingResponse(1u8, 655u16) // 65.5 C
+	let val = match mqttHub.IngestModbusAndPublish(var iot, 1u8, 5000, hotModbus.AsSlice(), 0.1, reg) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(val > 65.0 && val < 66.0)
+
+	// Read pushed MQTT messages (telemetry + alarm) from embedded smart-mqtt broker!
+	let m1 = match cli.NextMessage() {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("NextMessage 1 failed: " + e.ToString())
+			return
+		}
+	}
+	let m2 = match cli.NextMessage() {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("NextMessage 2 failed: " + e.ToString())
+			return
+		}
+	}
+	let bothTopics = m1.topic + "|" + m2.topic
+	let bothPayloads = m1.PayloadString() + "|" + m2.PayloadString()
+	t.Assert(bothTopics.Contains("iot/modbus-u1/telemetry"))
+	t.Assert(bothTopics.Contains("iot/modbus-u1/alarm"))
+	t.Assert(bothPayloads.Contains("snapshotBytes"))
+
+	// 4. Client publishes control command on `iot/modbus-u1/cmd` -> captured by IotMqttHub!
+	match cli.PublishString("iot/modbus-u1/cmd", #"{"action":"fan_on"}"#, .AtMostOnce, false) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("PublishString cmd failed: " + e.ToString())
+			return
+		}
+	}
+
+	var wMs: I64 = 0
+	for wMs < 1000 {
+		if mqttHub.ReceivedCommands().Len() >= 1 {
+			break
+		}
+		time.SleepMillis(10)
+		wMs += 10
+	}
+	let cmds = mqttHub.ReceivedCommands()
+	t.Equal(cmds.Len(), 1)
+	t.Equal(cmds[0].topic, "iot/modbus-u1/cmd")
+	t.Assert(cmds[0].payload.Contains("fan_on"))
+	_ = cli.Disconnect()
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV02HttpsHlsFlvAndRtmpsTls13MtlsTermination(t: ^testing.Test) {
+	// 1. Build Server cert + Client CA + valid client cert + rogue client cert
+	let srvRaw = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let srvCertPem = tls.EncodePemBlock("CERTIFICATE", srvRaw.certChainDer[0])
+	let srvKeyPem = match tls.EncodeEd25519Pkcs8Pem(srvRaw.ed25519Seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let caKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let caDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"Media Hub Client CA",
+		caKp.publicKey,
+		"Media Hub Client CA",
+		"20200101000000Z",
+		"20491231235959Z",
+		true,
+		[],
+		[],
+		33,
+		false,
+		false,
+		1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let caPem = tls.EncodePemBlock("CERTIFICATE", caDer)
+
+	let cliKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let cliDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"Media Hub Client CA",
+		cliKp.publicKey,
+		"studio-viewer",
+		"20200101000000Z",
+		"20491231235959Z",
+		false,
+		["studio-viewer"],
+		[],
+		1,
+		false,
+		true,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let cliCertPem = tls.EncodePemBlock("CERTIFICATE", cliDer)
+	let cliKeyPem = match tls.EncodeEd25519Pkcs8Pem(cliKp.seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	// Fail-closed TLS config validation checks
+	t.Assert(HubTlsConfig{ certPem: "bad"; keyPem: "bad" }.BuildTlsServerConfig().IsErr())
+	t.Assert(HubTlsConfig{ certPem: srvCertPem; keyPem: "" }.BuildTlsServerConfig().IsErr())
+	t.Assert(HubTlsConfig{
+		certPem: srvCertPem
+		keyPem: srvKeyPem
+		requireClientAuth: true
+		clientRootCaPem: ""
+	}.BuildTlsServerConfig().IsErr())
+
+	// 2. Start HubServer + HubHttpsServer (mTLS) + HubRtmpsServer (TLS 1.3)
+	var cfg = HubServerConfig.Default()
+	cfg.httpListenAddr = "127.0.0.1:0"
+	cfg.rtmpListenAddr = "127.0.0.1:0"
+	cfg.rtspListenAddr = "127.0.0.1:0"
+	var hub = match HubServer.Start(cfg) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer hub.Stop()
+
+	let httpsCfg = HubTlsConfig{
+		certPem: srvCertPem
+		keyPem: srvKeyPem
+		requireClientAuth: true
+		clientRootCaPem: caPem
+		alpnProtocols: ["http/1.1"]
+	}
+	var httpsSrv = match HubHttpsServer.Start("127.0.0.1:0", httpsCfg, hub.SharedState()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer httpsSrv.Stop()
+
+	let rtmpsCfg = HubTlsConfig{
+		certPem: srvCertPem
+		keyPem: srvKeyPem
+		requireClientAuth: false
+		clientRootCaPem: ""
+		alpnProtocols: []
+	}
+	var rtmpsSrv = match HubRtmpsServer.Start("127.0.0.1:0", rtmpsCfg, hub.SharedState()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer rtmpsSrv.Stop()
+
+	// 3. Valid mTLS HTTPS client fetches FLV + playable HLS index.m3u8 + seg_1.ts!
+	var goodCli = tls.TlsClientConfig.Default()
+	goodCli.serverName = "localhost"
+	t.Assert(goodCli.AddRootCaPem(srvCertPem).IsOk())
+	goodCli.clientCertPem = cliCertPem
+	goodCli.clientKeyPem = cliKeyPem
+
+	let flvUrl = "https://" + httpsSrv.listenAddr + "/live/demo.flv"
+	let flvResp = match tls.HttpsGetWithConfig(flvUrl, goodCli) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("HTTPS mTLS FLV get failed: " + e)
+			return
+		}
+	}
+	t.Equal(flvResp.statusCode, 200)
+	t.Assert(flvResp.body.Len() >= 13 && flvResp.body[0] == b'F' && flvResp.body[1] == b'L' && flvResp.body[2] == b'V')
+
+	let tsUrl = "https://" + httpsSrv.listenAddr + "/live/demo/seg_1.ts"
+	let tsResp = match tls.HttpsGetWithConfig(tsUrl, goodCli) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("HTTPS mTLS .ts get failed: " + e)
+			return
+		}
+	}
+	t.Equal(tsResp.statusCode, 200)
+	t.Assert(tsResp.body.Len() >= TS_PACKET_SIZE * 3)
+	t.Equal(tsResp.body.Len() % TS_PACKET_SIZE, 0)
+	t.Equal(tsResp.body[0], TS_SYNC_BYTE)
+
+	// Path traversal on HTTPS `.ts` route blocked with 400
+	let travUrl = "https://" + httpsSrv.listenAddr + "/live/demo/..secret.ts"
+	let travResp = match tls.HttpsGetWithConfig(travUrl, goodCli) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("HTTPS traversal request failed: " + e)
+			return
+		}
+	}
+	t.Equal(travResp.statusCode, 400)
+
+	// Missing client cert MUST be rejected fail-closed!
+	var noCertCli = tls.TlsClientConfig.Default()
+	noCertCli.serverName = "localhost"
+	t.Assert(noCertCli.AddRootCaPem(srvCertPem).IsOk())
+	t.Assert(tls.HttpsGetWithConfig(flvUrl, noCertCli).IsErr())
+
+	// 4. Real RTMPS client over TLS 1.3 publishes "secure_cam" -> verified in HubState.registry!
+	let rtmpsSa = match net.SocketAddr.Parse(rtmpsSrv.listenAddr) {
+		.Some(a) => a
+		.None => {
+			t.Fail("bad rtmpsAddr")
+			return
+		}
+	}
+	var rtmpsCliCfg = tls.TlsClientConfig.Default()
+	rtmpsCliCfg.serverName = "localhost"
+	t.Assert(rtmpsCliCfg.AddRootCaPem(srvCertPem).IsOk())
+	var rtmpsStream = match tls.TlsClient.Connect("127.0.0.1", rtmpsSa.port as I64, rtmpsCliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("RTMPS TLS connect failed: " + e)
+			return
+		}
+	}
+	defer rtmpsStream.Close()
+
+	// RTMP 1.0 C0+C1 -> S0+S1+S2 -> C2
+	let c0c1 = List[U8].WithCapacity(1 + rtsp.RTMP_HANDSHAKE_LEN)
+	c0c1.Push(rtsp.RTMP_VERSION)
+	var hi: I64 = 0
+	for hi < rtsp.RTMP_HANDSHAKE_LEN {
+		c0c1.Push((hi & 0xFF) as U8)
+		hi += 1
+	}
+	t.Assert(rtmpsStream.WriteAll(c0c1).IsOk())
+	let s0s1s2 = List[U8].WithCapacity(1 + rtsp.RTMP_HANDSHAKE_LEN * 2)
+	t.Assert(TestReadExactTls(var rtmpsStream, 1 + rtsp.RTMP_HANDSHAKE_LEN * 2, s0s1s2))
+	let c2 = List[U8].WithCapacity(rtsp.RTMP_HANDSHAKE_LEN)
+	c2.AppendSlice(s0s1s2.AsSlice()[1..1 + rtsp.RTMP_HANDSHAKE_LEN])
+	t.Assert(rtmpsStream.WriteAll(c2).IsOk())
+
+	// Send AMF0 publish("secure_cam") + AVC IDR video tag
+	let pubBody = List[U8].New()
+	_ = rtsp.EncodeAmf0(.StringVal("publish"), pubBody)
+	_ = rtsp.EncodeAmf0(.Number(2.0), pubBody)
+	_ = rtsp.EncodeAmf0(.Null, pubBody)
+	_ = rtsp.EncodeAmf0(.StringVal("secure_cam"), pubBody)
+	let pubWire = match rtsp.MuxRtmpMessage(3u32, 0u32, rtsp.RTMP_MSG_CMD_AMF0, 1u32, pubBody.AsSlice(), 128) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("MuxRtmpMessage publish: " + e.message)
+			return
+		}
+	}
+	t.Assert(rtmpsStream.WriteAll(pubWire).IsOk())
+
+	let avcPay: Array[U8, 11] = [
+		0x17u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x65u8, 0x88u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8,
+	]
+	let vidWire = match rtsp.MuxRtmpMessage(4u32, 100u32, rtsp.RTMP_MSG_VIDEO, 1u32, avcPay.AsSlice(), 128) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("MuxRtmpMessage video: " + e.message)
+			return
+		}
+	}
+	t.Assert(rtmpsStream.WriteAll(vidWire).IsOk())
+
+	var rWait: I64 = 0
+	for rWait < 1000 {
+		let hasCam = hub.SharedState()
+			.WithRead((st: ^HubState) => st.registry.FindIndex("secure_cam") >= 0)
+		if hasCam {
+			break
+		}
+		time.SleepMillis(10)
+		rWait += 10
+	}
+	let secFrames = hub.SharedState().WithRead((st: ^HubState) => {
+		let idx = st.registry.FindIndex("secure_cam")
+		if idx < 0 {
+			0
+		} else {
+			st.registry.streams[idx].totalFrames
+		}
+	})
+	t.Equal(secFrames, 1)
+}

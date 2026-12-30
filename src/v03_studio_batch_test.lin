@@ -1,0 +1,317 @@
+@file:When(BuildTarget.IS_TEST)
+
+import gb28181
+import std.net
+import std.os
+import std.runtime
+import std.testing
+import std.time
+import webrtc
+import std.strings
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV03ZeroCdnStudioConsoleCspNonceSvgIconsChartAndXss(t: ^testing.Test) {
+	var cfg = HubServerConfig.Default()
+	cfg.httpListenAddr = "127.0.0.1:0"
+	cfg.rtmpListenAddr = "127.0.0.1:0"
+	cfg.rtspListenAddr = "127.0.0.1:0"
+	var hub = match HubServer.Start(cfg) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer hub.Stop()
+
+	// 1. Fetch live studio console `GET /` and verify strict CSP nonce & zero external CDNs
+	let resp = match V03HttpExchange(hub.httpAddr, "GET", "/", "", "") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(resp.statusLine.Contains("200 OK"))
+	let csp = V03ExtractHeader(resp.headers, "content-security-policy")
+	t.Assert(csp.Contains("default-src 'none'"), "CSP must deny default-src")
+	t.Assert(csp.Contains("style-src 'nonce-"), "CSP must enforce style-src nonce")
+	t.Assert(!csp.Contains("unsafe-inline"), "CSP must not permit unsafe-inline")
+	t.Assert(!csp.Contains("unsafe-eval"), "CSP must not permit unsafe-eval")
+
+	let noncePrefix = "style-src 'nonce-"
+	let nStart = match csp.IndexOf(noncePrefix) {
+		.Some(idx) => idx + noncePrefix.Len()
+		.None => {
+			t.Fail("missing nonce in CSP: " + csp)
+			return
+		}
+	}
+	let rest = csp.Slice(nStart, csp.Len())
+	let nEnd = match rest.IndexOf("'") {
+		.Some(idx) => idx
+		.None => {
+			t.Fail("unterminated nonce in CSP")
+			return
+		}
+	}
+	let nonceVal = rest.Slice(0, nEnd)
+	t.Assert(nonceVal.Len() >= 16, "CSP nonce must be >= 16 chars")
+
+	let html = String.FromBytes(resp.body.AsSlice())
+	t.Assert(html.Contains("<style nonce=\"" + nonceVal + "\">"), "HTML <style nonce> must match CSP header")
+	t.Assert(!html.Contains("cdn.jsdelivr.net") && !html.Contains("unpkg.com") && !html.Contains("fonts.googleapis.com"))
+	t.Assert(html.Contains("<svg"), "studio console must embed inline SVG icons & charts")
+	t.Assert(html.Contains(#"data-icon="camera""#), "studio console must embed icons package camera vector")
+	t.Assert(html.Contains(#"data-icon="radio""#), "studio console must embed icons package radio vector")
+	t.Assert(html.Contains(#"data-icon="video""#), "studio console must embed icons package video vector")
+	t.Assert(html.Contains(#"data-icon="shield-check""#), "studio console must embed icons package shield-check vector")
+	t.Assert(html.Contains("Live Stream Telemetry"), "studio console must embed chart package stream telemetry SVG")
+	t.Assert(
+		html.Contains("IoT Telemetry &amp; Surveillance Overview") || html.Contains("IoT Telemetry"),
+		"studio console must embed chart package IoT telemetry SVG",
+	)
+
+	// 2. Verify `SanitizeStudioSvg` (`svg.SanitizeSvg`) strips script, event handlers, foreignObject, external href
+	let hostileSvg = #"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" onload="alert(1)"><script>evil()</script><foreignObject><b>x</b></foreignObject><a href="https://evil.test/steal"><path d="M0 0h24" onclick="hack()"/></a></svg>"#
+	let cleanSvg = SanitizeStudioSvg(hostileSvg)
+	t.Assert(cleanSvg.Contains("<svg"))
+	t.Assert(!cleanSvg.Contains("<script"))
+	t.Assert(!cleanSvg.Contains("onload"))
+	t.Assert(!cleanSvg.Contains("onclick"))
+	t.Assert(!cleanSvg.Contains("foreignObject"))
+	t.Assert(!cleanSvg.Contains("evil.test"))
+
+	// 3. Hostile caller-supplied CSP nonce cannot break out of `<style nonce="...">` attribute
+	let reg = StreamRegistry.New()
+	let dm = DanmakuHub.New(3, 5000)
+	let emptyCams: List[RegisteredCamera] = []
+	let emptyAlarms: List[AlarmEvent] = []
+	let sum = TelemetrySummary{
+		totalPoints: 10
+		lastValue: 25.0
+		minValue: 20.0
+		maxValue: 30.0
+		avgValue: 25.0
+		compressionRatio: 2.0
+		alarmCount: 0
+	}
+	let hostileNonce = #"" ><script>alert(1)</script><style nonce=""#
+	let injectedHtml = RenderStudioDashboardHtmlWithNonce(
+		hostileNonce,
+		reg,
+		dm,
+		emptyCams.AsSlice(),
+		sum,
+		emptyAlarms.AsSlice(),
+	)
+	t.Assert(!injectedHtml.Contains("<script>alert(1)</script>"), "malicious CSP nonce must be rejected/replaced")
+}
+
+@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+@Test
+pub fun TestV03ShutdownSignalSubscriptionSanity(t: ^testing.Test) {
+	match os.ShutdownSignal() {
+		.Ok(sub0) => {
+			var sub = sub0
+			sub.Close()
+		}
+		.Err(e) => t.Fail("os.ShutdownSignal failed on native target: " + e.ToString())
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV032BatchUdpGb28181RtpAndWebRtcCapabilities(t: ^testing.Test) {
+	// 1. Start HubServer + batch-UDP GB28181 RTP/PS receiver + batch-UDP RTP receiver + WebRTC gateway
+	var cfg = HubServerConfig.Default()
+	cfg.httpListenAddr = "127.0.0.1:0"
+	cfg.rtmpListenAddr = "127.0.0.1:0"
+	cfg.rtspListenAddr = "127.0.0.1:0"
+	var hub = match HubServer.Start(cfg) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer hub.Stop()
+
+	var gbUdpRx = match Gb28181UdpRtpReceiver.Start("127.0.0.1:0", "gb_udp_burst", 0x05F5E102u32, hub.SharedState()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("Gb28181UdpRtpReceiver.Start failed: " + e.ToString())
+			return
+		}
+	}
+	defer gbUdpRx.Stop()
+	t.Assert(gbUdpRx.Capabilities().IsOk(), "Gb28181UdpRtpReceiver.Capabilities should succeed")
+
+	// Send a multi-packet GB/T 28181 MPEG-PS/RTP burst via gb28181.GbRtpUdpTransport.SendPsRtpBurst!
+	var sender = match gb28181.GbRtpUdpTransport.BindHostPort("127.0.0.1", 0u16, gb28181.GbRtpUdpBatchConfig{}) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("sender GbRtpUdpTransport.BindHostPort failed: " + e.ToString())
+			return
+		}
+	}
+	defer sender.Close()
+
+	let sc: Array[U8, 4] = [0x00u8, 0x00u8, 0x00u8, 0x01u8]
+	let sps: Array[U8, 4] = [0x67u8, 0x42u8, 0x00u8, 0x1Eu8]
+	let pps: Array[U8, 4] = [0x68u8, 0xCEu8, 0x3Cu8, 0x80u8]
+	let idr = List[U8].WithCapacity(1800)
+	idr.Push(0x65u8)
+	var b: I64 = 1
+	for b < 1800 {
+		idr.Push((b * 13 + 7 & 0xFF) as U8)
+		b += 1
+	}
+	let annexB = List[U8].WithCapacity(1900)
+	annexB.AppendSlice(sc.AsSlice())
+	annexB.AppendSlice(sps.AsSlice())
+	annexB.AppendSlice(sc.AsSlice())
+	annexB.AppendSlice(pps.AsSlice())
+	annexB.AppendSlice(sc.AsSlice())
+	annexB.AppendSlice(idr.AsSlice())
+
+	let psBytes = match gb28181.MuxElementaryToPs(.H264, .Aac, false, true, true, 90000u64, annexB.AsSlice()) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Fragment across multiple RTP packets (mtu=600) so SendPsRtpBurst exercises multi-packet batching.
+	let rtpBurst = match gb28181.PacketizePsToRtp(psBytes.AsSlice(), 0x05F5E102u32, 10u16, 90000u32, 96u8, 600) {
+		.Ok(pkts) => pkts
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(rtpBurst.Len() >= 3, "expected >= 3 RTP/PS packets in burst")
+
+	let destSa = net.SocketAddr.New(net.IpAddr.LocalhostV4(), gbUdpRx.rtpPort)
+	match sender.SendPsRtpBurst(rtpBurst.AsSlice(), .Some(destSa)) {
+		.Ok(sent) => t.Equal(sent, rtpBurst.Len())
+		.Err(e) => {
+			t.Fail("SendPsRtpBurst failed: " + e.ToString())
+			return
+		}
+	}
+
+	var waited: I64 = 0
+	for waited < 2000 {
+		if gbUdpRx.Stats().nalusPublished >= 3 {
+			break
+		}
+		time.SleepMillis(10)
+		waited += 10
+	}
+	let gbStats = gbUdpRx.Stats()
+	t.Equal(gbStats.rtpPacketsIngested, rtpBurst.Len())
+	t.Assert(gbStats.nalusPublished >= 3, "expected SPS+PPS+IDR published via batch UDP GB28181 RTP")
+
+	// Verify live HTTP-FLV playback of the batch-UDP GB28181 stream.
+	let flvResp = match V03HttpExchange(hub.httpAddr, "GET", "/live/gb_udp_burst.flv", "", "") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(flvResp.statusLine.Contains("200 OK"))
+	t.Assert(flvResp.body.Len() > 13 && flvResp.body[0] == b'F' && flvResp.body[1] == b'L' && flvResp.body[2] == b'V')
+
+	// 2. Verify batch-UDP UdpRtpMediaReceiver burst ingest via SendToBatch -> RecvFromBatch.
+	var rtpRx = match UdpRtpMediaReceiver.Start("127.0.0.1:0", "127.0.0.1:0", "rtp_batch", 0x22334455u32, .Some(hub.SharedState())) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("UdpRtpMediaReceiver.Start failed: " + e.ToString())
+			return
+		}
+	}
+	defer rtpRx.Stop()
+	t.Assert(rtpRx.Capabilities().IsOk(), "UdpRtpMediaReceiver.Capabilities should succeed")
+
+	let rtpDest = match net.SocketAddr.Parse(rtpRx.rtpAddr) {
+		.Some(a) => a
+		.None => {
+			t.Fail("invalid rtpRx.rtpAddr")
+			return
+		}
+	}
+	var rawSender = match net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("rawSender bind failed: " + e.ToString())
+			return
+		}
+	}
+	defer rawSender.Close()
+
+	let rtpNalus: List[List[U8]] = [
+		[0x67u8, 0x42u8, 0x00u8, 0x1Eu8],
+		[0x68u8, 0xCEu8, 0x3Cu8, 0x80u8],
+		[0x65u8, 0x88u8, 0x84u8, 0x11u8, 0x22u8, 0x33u8],
+		[0x41u8, 0x9Au8, 0x10u8, 0x20u8, 0x30u8],
+	]
+	let rtpWires = List[List[U8]].WithCapacity(rtpNalus.Len())
+	var ri: I64 = 0
+	for ri < rtpNalus.Len() {
+		let w = webrtc.EncodeRtpPacket(webrtc.RtpPacket{
+			marker: true
+			payloadType: 96u8
+			seq: (100 + ri) as U16
+			timestamp: ((ri + 1) * 3000) as U32
+			ssrc: 0x22334455u32
+			payload: rtpNalus[ri]
+		})
+		rtpWires.Push(w)
+		ri += 1
+	}
+	let rtpDgrams = List[net.UdpDatagram].WithCapacity(rtpWires.Len())
+	ri = 0
+	for ri < rtpWires.Len() {
+		rtpDgrams.Push(net.UdpDatagram{ data: rtpWires[ri].AsSlice(); addr: rtpDest })
+		ri += 1
+	}
+	match rawSender.SendToBatch(rtpDgrams.AsSlice()) {
+		.Ok(n) => t.Equal(n, rtpNalus.Len())
+		.Err(e) => {
+			t.Fail("SendToBatch RTP failed: " + e.ToString())
+			return
+		}
+	}
+	waited = 0
+	for waited < 2000 {
+		if rtpRx.Stats().framesReassembled >= rtpNalus.Len() {
+			break
+		}
+		time.SleepMillis(10)
+		waited += 10
+	}
+	t.Equal(rtpRx.Stats().packetsReceived, rtpNalus.Len())
+	t.Equal(rtpRx.Stats().framesReassembled, rtpNalus.Len())
+
+	// 3. Verify HubWebRtcUdpGateway (`webrtc.WebRtcUdpBatchSocket`) capabilities probe.
+	var rtcGw = match HubWebRtcUdpGateway.Start("127.0.0.1:0", hub.SharedState()) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail("HubWebRtcUdpGateway.Start failed: " + e.ToString())
+			return
+		}
+	}
+	defer rtcGw.Stop()
+	t.Assert(rtcGw.Capabilities().IsOk(), "HubWebRtcUdpGateway.Capabilities should succeed")
+
+	// 4. Verify std.runtime.SetMemoryLimit query/set/restore works cleanly.
+	let prevLim = runtime.SetMemoryLimit(-1)
+	t.Assert(prevLim > 0, "SetMemoryLimit(-1) must return positive value")
+	let old = runtime.SetMemoryLimit(512 * 1024 * 1024)
+	t.Equal(old, prevLim)
+	t.Equal(runtime.SetMemoryLimit(-1), 512 * 1024 * 1024)
+	_ = runtime.SetMemoryLimit(prevLim)
+}

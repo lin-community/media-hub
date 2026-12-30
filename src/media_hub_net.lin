@@ -1,8 +1,7 @@
 //! Network-enabled root facade exports for `media-hub` (`HAS_NET && HAS_THREADS`).
 //!
-//! WORKAROUND(lin): `Lin 0.22.0-rc.1` rejects `pub import media_hub.*` with `SEM031` for
-//! hyphenated package names (`media-hub` vs `media_hub`); using `0.22.0-rc.1` unified
-//! zero-wrapper `pub alias` preserves canonical identity erasure with zero wrapper functions.
+//! WORKAROUND(lin): `SEM031` is fixed in `0.22.0-rc.2`; keep `pub alias` until `lin semver-check`
+//! stops emitting false `SV022` when migrating `pub alias` -> `pub import`.
 
 @file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 

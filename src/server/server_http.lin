@@ -1,0 +1,417 @@
+//! HTTP listener dispatch for `media-hub` server.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import std.net
+import std.sync
+import std.time
+import media_hub.core as hub_core
+import media_hub.media
+import media_hub.web
+import webrtc
+import std.strings
+
+fun HandleHttpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
+	var conn = connIn
+	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(5000))
+	conn.SetWriteTimeout(time.Duration.FromMillis(5000))
+	let reqBuf = List[U8].WithCapacity(4096)
+	var hdrEnd: I64 = -1
+	var contentLen: I64 = 0
+	var seenCl = false
+	var seenTe = false
+	for reqBuf.Len() < MAX_HTTP_REQ_BYTES {
+		match conn.Read(reqBuf, 2048) {
+			.Ok(n) => {
+				if n <= 0 {
+					break
+				}
+				if hdrEnd < 0 {
+					hdrEnd = FindCrlf2(reqBuf.AsSlice())
+					if hdrEnd >= 0 {
+						let hdrText = String.FromBytes(reqBuf.AsSlice()[0..hdrEnd])
+						let lines = hdrText.Split("\r\n")
+						var li: I64 = 1
+						for li < lines.Len() {
+							let low = lines[li].ToAsciiLower()
+							let isCl = match low.IndexOf("content-length:") {
+								.Some(idx) => idx == 0
+								.None => false
+							}
+							let isTe = match low.IndexOf("transfer-encoding:") {
+								.Some(idx) => idx == 0
+								.None => false
+							}
+							if isTe {
+								seenTe = true
+								if seenCl {
+									WriteHttpResponse(
+										var conn,
+										"400 Bad Request",
+										"text/plain",
+										"conflicting CL/TE".Bytes(),
+										"",
+									)
+									return
+								}
+							}
+							if isCl {
+								if seenCl || seenTe {
+									WriteHttpResponse(
+										var conn,
+										"400 Bad Request",
+										"text/plain",
+										"duplicate or conflicting Content-Length".Bytes(),
+										"",
+									)
+									return
+								}
+								seenCl = true
+								let v = String.FromBytes(lines[li].Bytes()[15..lines[li].Bytes().Len()])
+									.Trim()
+								match hub_core.ParseU64Dec(v) {
+									.Some(cl) => if cl > 32768u64 {
+										WriteHttpResponse(
+											var conn,
+											"413 Payload Too Large",
+											"text/plain",
+											"content-length exceeds 32 KiB limit".Bytes(),
+											"",
+										)
+										return
+									} else {
+										contentLen = cl as I64
+									}
+									.None => {
+										WriteHttpResponse(
+											var conn,
+											"400 Bad Request",
+											"text/plain",
+											"invalid Content-Length".Bytes(),
+											"",
+										)
+										return
+									}
+								}
+							}
+							li += 1
+						}
+					}
+				}
+				if hdrEnd >= 0 && reqBuf.Len() - (hdrEnd + 4) >= contentLen {
+					break
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	if hdrEnd < 0 {
+		if reqBuf.Len() >= MAX_HTTP_REQ_BYTES {
+			WriteHttpResponse(
+				var conn,
+				"413 Payload Too Large",
+				"text/plain",
+				"request headers exceed limit".Bytes(),
+				"",
+			)
+		} else {
+			WriteHttpResponse(var conn, "400 Bad Request", "text/plain", "bad request".Bytes(), "")
+		}
+		return
+	}
+
+	let hdrText = String.FromBytes(reqBuf.AsSlice()[0..hdrEnd])
+	let lines = hdrText.Split("\r\n")
+	if lines.Len() == 0 {
+		WriteHttpResponse(var conn, "400 Bad Request", "text/plain", "empty request".Bytes(), "")
+		return
+	}
+	let reqToks = lines[0].Split(" ")
+	if reqToks.Len() < 2 {
+		WriteHttpResponse(var conn, "400 Bad Request", "text/plain", "malformed request line".Bytes(), "")
+		return
+	}
+	let method = reqToks[0]
+	let fullPath = reqToks[1]
+	let path = match fullPath.IndexOf("?") {
+		.Some(q) => String.FromBytes(fullPath.Bytes()[0..q])
+		.None => fullPath
+	}
+	let bodyOff = hdrEnd + 4
+	let bodyAvail = reqBuf.Len() - bodyOff
+	let takeBody = if contentLen < bodyAvail {
+		contentLen
+	} else {
+		bodyAvail
+	}
+	let bodyStr = if takeBody > 0 {
+		String.FromBytes(reqBuf.AsSlice()[bodyOff..bodyOff + takeBody])
+	} else {
+		""
+	}
+
+	if path == "/healthz" {
+		WriteHttpResponse(var conn, "200 OK", "application/json", #"{"status":"ok"}"#.Bytes(), "")
+		return
+	}
+
+	if path == "/" {
+		let nonce = web.GenerateStudioCspNonce()
+		let html = state.WithWrite((st: ^HubState) => {
+			let sum = st.iot.Summarize(0, 9223372036854775807)
+			web.RenderStudioDashboardHtmlWithNonce(
+				nonce,
+				st.registry,
+				st.danmaku,
+				st.iot.cameras.AsSlice(),
+				sum,
+				st.iot.alarms.AsSlice(),
+			)
+		})
+		WriteHttpResponseWithSecHeaders(
+			var conn,
+			"200 OK",
+			"text/html; charset=utf-8",
+			html.Bytes(),
+			web.StudioSecurityHeadersWithNonce(nonce),
+			"",
+		)
+		return
+	}
+
+	// WebRTC WHIP (ingest) & WHEP (playback) HTTP signaling endpoints
+	if path == "/whip" || path.StartsWith("/whip/") || path == "/whep" || path.StartsWith("/whep/") {
+		var authHdr = ""
+		var ctHdr = ""
+		var ifMatchHdr = ""
+		var hi: I64 = 1
+		for hi < lines.Len() {
+			let ln = lines[hi]
+			let low = ln.ToAsciiLower()
+			if low.StartsWith("authorization:") {
+				authHdr = ln.Slice(14, ln.Len()).Trim()
+			} else if low.StartsWith("content-type:") {
+				ctHdr = ln.Slice(13, ln.Len()).Trim()
+			} else if low.StartsWith("if-match:") {
+				ifMatchHdr = ln.Slice(9, ln.Len()).Trim()
+			}
+			hi += 1
+		}
+		let wReq = webrtc.WhipHttpRequest{
+			method: method
+			path: path
+			authorization: authHdr
+			contentType: ctHdr
+			ifMatch: ifMatchHdr
+			body: bodyStr
+		}
+		let wResp = state.WithWrite((st: ^HubState) => st.webrtc.HandleHttp(wReq))
+		let extraSb = StringBuilder.WithCapacity(128)
+		if wResp.location.Len() > 0 {
+			extraSb.Append("Location: ")
+			extraSb.Append(wResp.location)
+		}
+		if wResp.etag.Len() > 0 {
+			if extraSb.Len() > 0 {
+				extraSb.Append("\r\n")
+			}
+			extraSb.Append("ETag: ")
+			extraSb.Append(wResp.etag)
+		}
+		let respCt = if wResp.contentType.Len() > 0 {
+			wResp.contentType
+		} else {
+			"text/plain"
+		}
+		WriteHttpResponse(
+			var conn,
+			wResp.status.ToString() + " " + wResp.reason,
+			respCt,
+			wResp.body.Bytes(),
+			extraSb.Build(),
+		)
+		return
+	}
+
+	let isLivePath = match path.IndexOf("/live/") {
+		.Some(idx) => idx == 0
+		.None => false
+	}
+	if isLivePath {
+		let rest = String.FromBytes(path.Bytes()[6..path.Bytes().Len()])
+		let rb = rest.Bytes()
+		// Playable HLS MPEG-TS routes: `/live/<id>/index.m3u8` and `/live/<id>/seg_<seq>.ts`
+		if let .Some(slashIdx) = rest.IndexOf("/") {
+			let sid = String.FromBytes(rb[0..slashIdx])
+			let leaf = String.FromBytes(rb[slashIdx + 1..rb.Len()])
+			// Reject nested slashes, traversal, or illegal stream IDs strictly.
+			if hub_core.ValidateStreamId(sid).IsErr() || leaf.Contains("/") ||
+					leaf.Contains("\\") || leaf.Contains("..") {
+				WriteHttpResponse(var conn, "400 Bad Request", "text/plain", "invalid live segment path".Bytes(), "")
+				return
+			}
+			if leaf == "index.m3u8" {
+				let maybePlay = state.WithRead[?String]((st: ^HubState) => {
+					let idx = st.registry.FindIndex(sid)
+					if idx < 0 {
+						return Option[String].None
+					}
+					Option[String].Some(st.registry.streams[idx].RenderHlsTsPlaylist())
+				})
+				match maybePlay {
+					.Some(m3u8) => WriteHttpResponse(
+						var conn,
+						"200 OK",
+						"application/vnd.apple.mpegurl",
+						m3u8.Bytes(),
+						"",
+					)
+					.None => WriteHttpResponse(var conn, "404 Not Found", "text/plain", "stream not found".Bytes(), "")
+				}
+				return
+			}
+			match media.ValidateTsSegmentFileName(leaf) {
+				.Some(seq) => {
+					let maybeTs = state.WithRead[?List[U8]]((st: ^HubState) => {
+						let idx = st.registry.FindIndex(sid)
+						if idx < 0 {
+							return Option[List[U8]].None
+						}
+						st.registry.streams[idx].GetTsSegment(seq)
+					})
+					match maybeTs {
+						.Some(tsData) => WriteHttpResponse(var conn, "200 OK", "video/mp2t", tsData.AsSlice(), "")
+						.None => WriteHttpResponse(
+							var conn,
+							"404 Not Found",
+							"text/plain",
+							"segment not found".Bytes(),
+							"",
+						)
+					}
+					return
+				}
+				.None => {
+					WriteHttpResponse(var conn, "400 Bad Request", "text/plain", "invalid segment filename".Bytes(), "")
+					return
+				}
+			}
+		}
+		if rb.Len() > 4 && String.FromBytes(rb[rb.Len() - 4..rb.Len()]) == ".flv" {
+			let sid = String.FromBytes(rb[0..rb.Len() - 4])
+			let maybeFlv = state.WithRead[?List[U8]]((st: ^HubState) => {
+				let idx = st.registry.FindIndex(sid)
+				if idx < 0 {
+					return Option[List[U8]].None
+				}
+				match st.registry.streams[idx].BuildInstantStartFlv() {
+					.Ok(b) => Option[List[U8]].Some(b)
+					.Err(_) => Option[List[U8]].None
+				}
+			})
+			match maybeFlv {
+				.Some(flvOut) => WriteHttpResponse(var conn, "200 OK", "video/x-flv", flvOut.AsSlice(), "")
+				.None => WriteHttpResponse(var conn, "404 Not Found", "text/plain", "stream not found".Bytes(), "")
+			}
+			return
+		}
+		if rb.Len() > 5 && String.FromBytes(rb[rb.Len() - 5..rb.Len()]) == ".m3u8" {
+			let sid = String.FromBytes(rb[0..rb.Len() - 5])
+			let maybeM3u8 = state.WithRead[?String]((st: ^HubState) => {
+				let idx = st.registry.FindIndex(sid)
+				if idx < 0 {
+					return Option[String].None
+				}
+				Option[String].Some(st.registry.streams[idx].RenderLlHlsPlaylist())
+			})
+			match maybeM3u8 {
+				.Some(m3u8) => WriteHttpResponse(var conn, "200 OK", "application/vnd.apple.mpegurl", m3u8.Bytes(), "")
+				.None => WriteHttpResponse(var conn, "404 Not Found", "text/plain", "stream not found".Bytes(), "")
+			}
+			return
+		}
+		if rb.Len() > 5 && String.FromBytes(rb[rb.Len() - 5..rb.Len()]) == ".mjpg" {
+			let sid = String.FromBytes(rb[0..rb.Len() - 5])
+			let boundary = "linmjpegframe"
+			let maybeMjpg = state.WithRead[?List[U8]]((st: ^HubState) => {
+				let idx = st.registry.FindIndex(sid)
+				if idx < 0 {
+					return Option[List[U8]].None
+				}
+				Option[List[U8]].Some(st.registry.streams[idx].BuildMjpegChunk(boundary))
+			})
+			match maybeMjpg {
+				.Some(mjpgOut) => WriteHttpResponse(
+					var conn,
+					"200 OK",
+					"multipart/x-mixed-replace; boundary=${boundary}",
+					mjpgOut.AsSlice(),
+					"",
+				)
+				.None => WriteHttpResponse(var conn, "404 Not Found", "text/plain", "stream not found".Bytes(), "")
+			}
+			return
+		}
+	}
+
+	if path == "/api/danmaku" {
+		if method == "POST" {
+			let sid = ParseFormParam(bodyStr, "stream")
+			let user = ParseFormParam(bodyStr, "user")
+			let text = ParseFormParam(bodyStr, "text")
+			let effSid = if sid.Bytes().Len() > 0 { sid } else { "demo" }
+			let effUser = if user.Bytes().Len() > 0 { user } else { "anon" }
+			let effText = if text.Bytes().Len() > 0 {
+				text
+			} else {
+				"hello"
+			}
+			let resPair = state.WithWrite((st: ^HubState) => {
+				st.nextTsMs += 10
+				match st.danmaku.Post(effSid, effUser, effText, st.nextTsMs) {
+					.Ok(_) => .("200 OK", web.RenderDanmakuJson(st.danmaku))
+					.Err(e) => if e.kind == .RateLimited {
+						.("429 Too Many Requests", #"{"error":"rate_limited"}"#)
+					} else {
+						.("400 Bad Request", #"{"error":"invalid_danmaku"}"#)
+					}
+				}
+			})
+			WriteHttpResponse(var conn, resPair.0, "application/json", resPair.1.Bytes(), "")
+			return
+		}
+		let json = state.WithRead((st: ^HubState) => web.RenderDanmakuJson(st.danmaku))
+		WriteHttpResponse(var conn, "200 OK", "application/json", json.Bytes(), "")
+		return
+	}
+
+	if path == "/api/iot/telemetry" {
+		if method == "POST" {
+			let regStr = ParseFormParam(bodyStr, "reg")
+			let regVal = match hub_core.ParseU64Dec(regStr) {
+				.Some(v) => if v <= 65535u64 { v as U16 } else { 250u16 }
+				.None => 250u16
+			}
+			let json = state.WithWrite((st: ^HubState) => {
+				st.nextTsMs += 1000
+				let modbusFrame = iot.BuildModbusRtuHoldingResponse(1u8, regVal)
+				_ = st.iot.IngestModbusRtu(1u8, st.nextTsMs, modbusFrame.AsSlice(), 0.1, st.registry)
+				let sum = st.iot.Summarize(0, 9223372036854775807)
+				web.RenderTelemetryJson(sum, st.iot.cameras.AsSlice(), st.iot.alarms.AsSlice())
+			})
+			WriteHttpResponse(var conn, "200 OK", "application/json", json.Bytes(), "")
+			return
+		}
+		let json = state.WithWrite((st: ^HubState) => {
+			let sum = st.iot.Summarize(0, 9223372036854775807)
+			web.RenderTelemetryJson(sum, st.iot.cameras.AsSlice(), st.iot.alarms.AsSlice())
+		})
+		WriteHttpResponse(var conn, "200 OK", "application/json", json.Bytes(), "")
+		return
+	}
+
+	WriteHttpResponse(var conn, "404 Not Found", "text/plain", "not found".Bytes(), "")
+}
+
+// --- Real TCP RTMP 1.0 Ingest Listener (Handshake + AMF0 Publish -> Live GOP Cache) ---

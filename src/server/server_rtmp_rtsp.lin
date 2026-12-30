@@ -1,0 +1,322 @@
+//! RTMP 1.0 and RTSP 1.0 listeners for `media-hub` server.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import rtsp
+import std.net
+import std.sync
+import std.time
+import media_hub.core as hub_core
+import std.strings
+
+fun AcceptRtmpLoop(listener: net.TcpListener, state: ^sync.RwLock[HubState], stopped: ^atomic.Bool) {
+	for !stopped.Load() {
+		match listener.Accept() {
+			.Ok(conn) => {
+				let st = state
+				_ = spawn { HandleRtmpConn(conn, st) }
+			}
+			.Err(_) => {
+				if stopped.Load() {
+					break
+				}
+				time.SleepMillis(5)
+			}
+		}
+	}
+}
+
+fun SendRtmpResultCmd(var conn: net.TcpStream, txId: F64, code: String) {
+	let body = List[U8].New()
+	_ = rtsp.EncodeAmf0(.StringVal("_result"), body)
+	_ = rtsp.EncodeAmf0(.Number(txId), body)
+	_ = rtsp.EncodeAmf0(.Null, body)
+	let info = List[rtsp.Amf0Prop].New()
+	info.Push(rtsp.Amf0Prop{ key: "code"; value: .StringVal(code) })
+	_ = rtsp.EncodeAmf0(.Object(info), body)
+	match rtsp.MuxRtmpMessage(3u32, 0u32, rtsp.RTMP_MSG_CMD_AMF0, 0u32, body.AsSlice(), 4096) {
+		.Ok(wire) => _ = WriteAllTcp(var conn, wire.AsSlice())
+		.Err(_) => {}
+	}
+}
+
+fun HandleRtmpConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
+	var conn = connIn
+	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(10000))
+	conn.SetWriteTimeout(time.Duration.FromMillis(10000))
+	var hs = rtsp.RtmpServerHandshake.New()
+	let c0c1 = List[U8].WithCapacity(1 + rtsp.RTMP_HANDSHAKE_LEN)
+	if !ReadExactTcp(var conn, 1 + rtsp.RTMP_HANDSHAKE_LEN, c0c1) {
+		return
+	}
+	let s0s1s2 = match hs.ProcessC0C1(c0c1.AsSlice(), 0u32, 0x2026u32) {
+		.Ok(b) => b
+		.Err(_) => return
+	}
+	if !WriteAllTcp(var conn, s0s1s2.AsSlice()) {
+		return
+	}
+	let c2 = List[U8].WithCapacity(rtsp.RTMP_HANDSHAKE_LEN)
+	if !ReadExactTcp(var conn, rtsp.RTMP_HANDSHAKE_LEN, c2) {
+		return
+	}
+	match hs.ProcessC2(c2.AsSlice()) {
+		.Ok(_) => {}
+		.Err(_) => return
+	}
+
+	var demux = rtsp.RtmpChunkDemuxer.New()
+	let rxBuf = List[U8].WithCapacity(8192)
+	var streamKey = ""
+	var publishAuthorized = false
+	let msgs = List[rtsp.RtmpMessage].New()
+
+	for rxBuf.Len() < MAX_RTMP_INGEST_BYTES {
+		match conn.Read(rxBuf, 4096) {
+			.Ok(n) => {
+				if n <= 0 {
+					break
+				}
+				msgs.Clear()
+				let consumed = match demux.FeedInto(rxBuf.AsSlice(), msgs) {
+					.Ok(c) => c
+					.Err(_) => break
+				}
+				if consumed > 0 {
+					let rem = rxBuf.Len() - consumed
+					if rem > 0 {
+						let rest = List[U8].WithCapacity(rem)
+						rest.AppendSlice(rxBuf.AsSlice()[consumed..rxBuf.Len()])
+						rxBuf.Clear()
+						rxBuf.AppendSlice(rest.AsSlice())
+					} else {
+						rxBuf.Clear()
+					}
+				}
+				var mi: I64 = 0
+				for mi < msgs.Len() {
+					let m = msgs[mi]
+					if m.msgType == rtsp.RTMP_MSG_CMD_AMF0 {
+						match rtsp.DecodeAmf0(m.payload.AsSlice(), 0) {
+							.Ok(rCmd) => {
+								match rCmd.value {
+									.StringVal(cmdName) => {
+										var txId = 1.0
+										match rtsp.DecodeAmf0(m.payload.AsSlice(), rCmd.nextOffset) {
+											.Ok(rTx) => {
+												match rTx.value {
+													.Number(v) => txId = v
+													_ => {}
+												}
+												if cmdName == "connect" {
+													SendRtmpResultCmd(var conn, txId, "NetConnection.Connect.Success")
+												} else if cmdName == "createStream" {
+													let respBody = List[U8].New()
+													_ = rtsp.EncodeAmf0(.StringVal("_result"), respBody)
+													_ = rtsp.EncodeAmf0(.Number(txId), respBody)
+													_ = rtsp.EncodeAmf0(.Null, respBody)
+													_ = rtsp.EncodeAmf0(.Number(1.0), respBody)
+													match rtsp.MuxRtmpMessage(
+														3u32,
+														0u32,
+														rtsp.RTMP_MSG_CMD_AMF0,
+														0u32,
+														respBody.AsSlice(),
+														demux.chunkSize,
+													) {
+														.Ok(w) => _ = WriteAllTcp(var conn, w.AsSlice())
+														.Err(_) => {}
+													}
+												} else if cmdName == "publish" {
+													var validKey = false
+													match rtsp.DecodeAmf0(m.payload.AsSlice(), rTx.nextOffset) {
+														.Ok(rObj) => {
+															match rtsp.DecodeAmf0(m.payload.AsSlice(), rObj.nextOffset) {
+																.Ok(rKey) => {
+																	match rKey.value {
+																		.StringVal(sk) => {
+																			match hub_core.ValidateStreamId(sk) {
+																				.Ok(_) => {
+																					streamKey = sk
+																					validKey = true
+																				}
+																				.Err(_) => {}
+																			}
+																		}
+																		_ => {}
+																	}
+																}
+																.Err(_) => {}
+															}
+														}
+														.Err(_) => {}
+													}
+													if validKey {
+														publishAuthorized = true
+														SendRtmpResultCmd(var conn, 0.0, "NetStream.Publish.Start")
+													} else {
+														publishAuthorized = false
+														SendRtmpResultCmd(var conn, 0.0, "NetStream.Publish.BadName")
+														return
+													}
+												}
+											}
+											.Err(_) => {}
+										}
+									}
+									_ => {}
+								}
+							}
+							.Err(_) => {}
+						}
+					} else if m.msgType == rtsp.RTMP_MSG_VIDEO && m.payload.Len() > 0 && publishAuthorized {
+						let sk = streamKey
+						let ts = m.timestamp
+						let pay = m.payload
+						_ = state.WithWrite((st: ^HubState) => {
+							let pSl = pay.AsSlice()
+							// Unwrap standard RTMP/FLV AVC NALU header `[0x17/0x27, 0x01, cts(3B), nalu...]` if present.
+							if pSl.Len() >= 6 && (pSl[0] == 0x17u8 || pSl[0] == 0x27u8) && pSl[1] == 0x01u8 {
+								_ = st.registry.PublishNalu(sk, ts, pSl[5..pSl.Len()])
+							} else {
+								_ = st.registry.PublishNalu(sk, ts, pSl)
+							}
+							0
+						})
+					}
+					mi += 1
+				}
+			}
+			.Err(_) => break
+		}
+	}
+}
+
+// --- Real TCP RTSP 1.0 Listener (OPTIONS/DESCRIBE/SETUP/PLAY/TEARDOWN + Digest Anti-Replay) ---
+
+fun AcceptRtspLoop(listener: net.TcpListener, state: ^sync.RwLock[HubState], stopped: ^atomic.Bool) {
+	for !stopped.Load() {
+		match listener.Accept() {
+			.Ok(conn) => {
+				let st = state
+				_ = spawn { HandleRtspConn(conn, st) }
+			}
+			.Err(_) => {
+				if stopped.Load() {
+					break
+				}
+				time.SleepMillis(5)
+			}
+		}
+	}
+}
+
+fun HandleRtspConn(connIn: net.TcpStream, state: ^sync.RwLock[HubState]) {
+	var conn = connIn
+	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(10000))
+	conn.SetWriteTimeout(time.Duration.FromMillis(10000))
+	let sdp = state.WithRead((st: ^HubState) => {
+		let idx = st.registry.FindIndex("demo")
+		if idx >= 0 {
+			st.registry.streams[idx].BuildRtspSdp()
+		} else {
+			""
+		}
+	})
+	var sess = rtsp.RtspServerSession.New("HUBSESS001", sdp)
+	let buf = List[U8].WithCapacity(4096)
+
+	var reqCount: I64 = 0
+	for reqCount < MAX_RTSP_CONN_REQS {
+		match conn.Read(buf, 2048) {
+			.Ok(n) => {
+				if n <= 0 {
+					break
+				}
+				if buf.Len() > rtsp.MAX_RTSP_HEADER_BYTES * 2 {
+					break
+				}
+				for true {
+					match rtsp.ParseRtspRequest(buf.AsSlice()) {
+						.Ok(req) => {
+							reqCount += 1
+							let consumed = req.consumedBytes
+							let rem = buf.Len() - consumed
+							if rem > 0 {
+								let rest = List[U8].WithCapacity(rem)
+								rest.AppendSlice(buf.AsSlice()[consumed..buf.Len()])
+								buf.Clear()
+								buf.AppendSlice(rest.AsSlice())
+							} else {
+								buf.Clear()
+							}
+
+							let needsAuth = req.method == .Describe || req.method == .Setup || req.method == .Play
+							let authRespOpt: ?rtsp.RtspResponse = if needsAuth {
+								state.WithWrite[?rtsp.RtspResponse]((st: ^HubState) => {
+									if req.authorization.Bytes().Len() == 0 {
+										let ch = st.rtspAuth.IssueChallenge(.Sha256)
+										var unauth = rtsp.RtspResponse.New(401u16, "Unauthorized", req.cseq)
+										_ = unauth.AddHeader("WWW-Authenticate", ch)
+										return Option[rtsp.RtspResponse].Some(unauth)
+									}
+									match st.rtspAuth.VerifyAuthorization(
+										req.authorization,
+										st.rtspUser,
+										st.rtspPass,
+										req.method.ToString(),
+										req.uri,
+									) {
+										.Ok(_) => Option[rtsp.RtspResponse].None
+										.Err(e) => {
+											let ch = st.rtspAuth.IssueChallenge(.Sha256)
+											var unauth = rtsp.RtspResponse.New(401u16, "Unauthorized", req.cseq)
+											_ = unauth.AddHeader("WWW-Authenticate", ch)
+											_ = unauth.AddHeader("X-Auth-Error", e.kind.ToString())
+											Option[rtsp.RtspResponse].Some(unauth)
+										}
+									}
+								})
+							} else {
+								.None
+							}
+
+							let resp = match authRespOpt {
+								.Some(r) => r
+								.None => match sess.HandleRequest(req) {
+									.Ok(r) => r
+									.Err(_) => rtsp.RtspResponse.New(455u16, "Method Not Valid in This State", req.cseq)
+								}
+							}
+							match rtsp.FormatRtspResponse(resp) {
+								.Ok(wire) => {
+									if !WriteAllTcp(var conn, wire.Bytes()) {
+										return
+									}
+								}
+								.Err(_) => return
+							}
+							if sess.state == .Closed {
+								return
+							}
+						}
+						.Err(e) => {
+							if e.kind == .TruncatedPacket {
+								break
+							}
+							let errResp = rtsp.RtspResponse.New(400u16, "Bad Request", 0u32)
+							if let .Ok(wire) = rtsp.FormatRtspResponse(errResp) {
+								_ = WriteAllTcp(var conn, wire.Bytes())
+							}
+							return
+						}
+					}
+				}
+			}
+			.Err(_) => break
+		}
+	}
+}

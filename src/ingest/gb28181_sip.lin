@@ -1,0 +1,501 @@
+//! GB/T 28181 SIP session state machine (split from `gb28181.lin`).
+
+import gb28181
+import media_hub.core
+import media_hub.iot
+import media_hub.media
+import std.strings
+
+/// Dialog state for an active GB/T 28181 media invite session.
+pub enum GbSipDialogState {
+	Inviting
+	Streaming
+	Closed
+}
+
+def GbSipDialogState: Eq, ToString {
+	pub fun Eq(self, other: GbSipDialogState) -> Bool {
+		match self {
+			.Inviting => match other {
+				.Inviting => true
+				_ => false
+			}
+			.Streaming => match other {
+				.Streaming => true
+				_ => false
+			}
+			.Closed => match other {
+				.Closed => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Inviting => "inviting"
+			.Streaming => "streaming"
+			.Closed => "closed"
+		}
+	}
+}
+
+/// Registered GB/T 28181 device record.
+pub struct GbRegisteredDevice {
+	pub deviceId: String
+	pub uri: String
+	pub lastKeepaliveMs: I64
+}
+
+/// Active GB/T 28181 INVITE/ACK/BYE media session.
+pub struct GbSipSession {
+	pub callId: String
+	pub deviceId: String
+	pub streamId: String
+	pub ssrc10: String
+	pub state: GbSipDialogState
+}
+
+/// Formatted SIP/2.0 response produced by `Gb28181SipServer`.
+pub struct GbSipResponse {
+	pub statusCode: I64
+	pub reason: String
+	pub wire: String
+}
+
+/// Production GB/T 28181-2016/2022 SIP platform adapter backed directly by `gb28181.GbServer`:
+/// supports MD5/SHA-256/SM3 Digest auth with monotonic `nc` anti-replay, Keepalive, Catalog,
+/// PTZ `DeviceControl`, and `INVITE`/`ACK`/`BYE` media dialog activation in `StreamRegistry`.
+pub struct Gb28181SipServer {
+	pub realm: String
+	pub user: String
+	pub password: String
+	pub mediaRecvIp: String
+	pub mediaRecvPort: U16
+	pub digestAlgorithm: gb28181.DigestAlgorithm
+	pub gbServer: gb28181.GbServer
+	pub devices: Map[String, GbRegisteredDevice]
+	pub sessions: Map[String, GbSipSession]
+	legacyReplayAs401: Bool
+}
+
+fun SafeGbStreamId(devOrChanId: String) -> String {
+	let sb = StringBuilder.WithCapacity(devOrChanId.Len() + 3)
+	sb.Append("gb_")
+	let bs = devOrChanId.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() && sb.Len() < 64 {
+		let c = bs[i]
+		if (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') ||
+				c == b'-' || c == b'_' {
+			sb.AppendByte(c)
+		}
+		i += 1
+	}
+	let id = sb.Build()
+	if id.Len() > 3 { id } else { "gb_device" }
+}
+
+def Gb28181SipServer {
+	/// Creates a `Gb28181SipServer` (SHA-256 Digest default for v0.2 backwards compatibility).
+	/// Use `NewSm3` or `NewWithAlgorithm` for GB/T 28181-2022 SM3 Digest authentication.
+	pub fun New(
+		realm: String,
+		user: String,
+		password: String,
+		secret: Slice[U8],
+		mediaRecvIp: String,
+		mediaRecvPort: U16,
+	) -> Gb28181SipServer {
+		Gb28181SipServer.NewInternal(
+			"34020000002000000001",
+			realm,
+			user,
+			password,
+			secret,
+			mediaRecvIp,
+			mediaRecvPort,
+			.Sha256,
+			true,
+		)
+	}
+
+	/// Creates a GB/T 28181-2022 `Gb28181SipServer` using national-standard `SM3` Digest authentication.
+	pub fun NewSm3(
+		serverId: String,
+		realm: String,
+		user: String,
+		password: String,
+		secret: Slice[U8],
+		mediaRecvIp: String,
+		mediaRecvPort: U16,
+	) -> Gb28181SipServer {
+		Gb28181SipServer.NewInternal(serverId, realm, user, password, secret, mediaRecvIp, mediaRecvPort, .Sm3, false)
+	}
+
+	/// Creates a `Gb28181SipServer` with an explicit `gb28181.DigestAlgorithm` (`Md5`, `Sha256`, or `Sm3`).
+	pub fun NewWithAlgorithm(
+		serverId: String,
+		realm: String,
+		user: String,
+		password: String,
+		secret: Slice[U8],
+		mediaRecvIp: String,
+		mediaRecvPort: U16,
+		algorithm: gb28181.DigestAlgorithm,
+	) -> Gb28181SipServer {
+		Gb28181SipServer.NewInternal(
+			serverId,
+			realm,
+			user,
+			password,
+			secret,
+			mediaRecvIp,
+			mediaRecvPort,
+			algorithm,
+			false,
+		)
+	}
+
+	fun NewInternal(
+		serverId: String,
+		realm: String,
+		user: String,
+		password: String,
+		secret: Slice[U8],
+		mediaRecvIp: String,
+		mediaRecvPort: U16,
+		algorithm: gb28181.DigestAlgorithm,
+		legacyReplayAs401: Bool,
+	) -> Gb28181SipServer {
+		let cfg = gb28181.GbServerConfig{
+			serverId: serverId
+			domain: realm
+			realm: realm
+			host: mediaRecvIp
+			port: 5060u16
+			defaultPassword: password
+			digestAlgorithm: algorithm
+			requireQop: true
+			nonceTtlSec: 300
+			defaultExpiresSec: 3600
+			keepaliveTimeoutSec: 180
+			maxDevices: iot.MAX_REGISTERED_CAMERAS
+		}
+		var srv = gb28181.GbServer.New(cfg, String.FromBytes(secret))
+		if user.Len() > 0 {
+			srv.SetDevicePassword(user, password)
+		}
+		Gb28181SipServer{
+			realm: realm
+			user: user
+			password: password
+			mediaRecvIp: mediaRecvIp
+			mediaRecvPort: mediaRecvPort
+			digestAlgorithm: algorithm
+			gbServer: srv
+			devices: [:]
+			sessions: [:]
+			legacyReplayAs401: legacyReplayAs401
+		}
+	}
+
+	/// Configures an explicit per-device password in the underlying `gb28181.GbServer`.
+	pub fun SetDevicePassword(var self, deviceId: String, password: String) {
+		self.gbServer.SetDevicePassword(deviceId, password)
+	}
+
+	pub fun Close(var self) {
+		self.sessions.Clear()
+		self.devices.Clear()
+	}
+
+	/// Returns the number of currently active (non-closed) SIP sessions.
+	pub fun ActiveSessionCount(self) -> I64 {
+		self.sessions.Len()
+	}
+
+	/// Returns the number of registered devices tracked in `gb28181.GbServer`.
+	pub fun DeviceCount(self) -> I64 {
+		self.gbServer.DeviceCount()
+	}
+
+	/// Returns all MANSCDP Catalog channels discovered under `deviceId`.
+	pub fun ListCatalogChannels(self, deviceId: String) -> List[gb28181.CatalogItem] {
+		self.gbServer.ListChannels(deviceId)
+	}
+
+	/// Sweeps expired device registrations and Keepalive timeouts at `nowSec`.
+	pub fun SweepTimeouts(var self, nowSec: I64) -> List[String] {
+		self.gbServer.SweepTimeouts(nowSec)
+	}
+
+	/// Builds an outbound GB/T 28181 Catalog query SIP request via `gb28181.GbServer`.
+	pub fun BuildCatalogQuery(var self, deviceId: String, sn: U32) -> gb28181.SipRequest ! core.HubError {
+		match self.gbServer.BuildCatalogQueryRequest(deviceId, sn) {
+			.Ok(req) => .Ok(req)
+			.Err(e) => .Err(MapGbErr(e))
+		}
+	}
+
+	/// Builds an outbound GB/T 28181 PTZ control SIP request via `gb28181.GbServer`.
+	pub fun BuildPtzControl(
+		var self,
+		deviceId: String,
+		channelId: String,
+		sn: U32,
+		ptz: gb28181.PtzCommand,
+	) -> gb28181.SipRequest ! core.HubError {
+		match self.gbServer.BuildPtzControlRequest(deviceId, channelId, sn, ptz) {
+			.Ok(req) => .Ok(req)
+			.Err(e) => .Err(MapGbErr(e))
+		}
+	}
+
+	/// Builds an outbound platform-initiated `INVITE` SIP request with GB/T 28181 SDP targeting `channelId`.
+	pub fun BuildMediaInvite(
+		var self,
+		deviceId: String,
+		channelId: String,
+		ssrc10: String,
+		transport: gb28181.GbMediaTransport,
+	) -> gb28181.SipRequest ! core.HubError {
+		let sdpCfg = gb28181.GbSdp{
+			deviceId: channelId
+			sessionType: .Play
+			ip: self.mediaRecvIp
+			port: self.mediaRecvPort
+			transport: transport
+			direction: "recvonly"
+			ssrc10: ssrc10
+		}
+		match self.gbServer.BuildInviteRequest(deviceId, channelId, sdpCfg) {
+			.Ok(req) => .Ok(req)
+			.Err(e) => .Err(MapGbErr(e))
+		}
+	}
+
+	/// Completes a platform-initiated `INVITE` upon receiving `200 OK`, activates the channel stream
+	/// in `registry`, and returns the `ACK` SIP request.
+	pub fun CompleteInviteOk(
+		var self,
+		resp: gb28181.SipResponse,
+		var registry: media.StreamRegistry,
+	) -> gb28181.SipRequest ! core.HubError {
+		let ack = match self.gbServer.HandleInviteOk(resp) {
+			.Ok(a) => a
+			.Err(e) => return .Err(MapGbErr(e))
+		}
+		let callId = resp.CallId()
+		if let .Some(dlg) = self.gbServer.GetDialog(callId) {
+			let sid = SafeGbStreamId(dlg.channelId)
+			try core.ValidateStreamId(sid)
+			_ = try registry.GetOrCreate(sid)
+			self.sessions.Set(callId, GbSipSession{
+				callId: callId
+				deviceId: dlg.deviceId
+				streamId: sid
+				ssrc10: dlg.ssrc10
+				state: .Streaming
+			})
+		}
+		.Ok(ack)
+	}
+
+	/// Builds an outbound `BYE` request to tear down an established media dialog and reclaims session state.
+	pub fun BuildMediaBye(var self, callId: String) -> gb28181.SipRequest ! core.HubError {
+		let bye = match self.gbServer.BuildByeRequest(callId) {
+			.Ok(b) => b
+			.Err(e) => return .Err(MapGbErr(e))
+		}
+		_ = self.sessions.Delete(callId)
+		.Ok(bye)
+	}
+
+	fun EncodeResponse(resp: gb28181.SipResponse) -> GbSipResponse ! core.HubError {
+		let wire = match resp.EncodeString() {
+			.Ok(s) => s
+			.Err(e) => return .Err(MapGbErr(e))
+		}
+		.Ok(GbSipResponse{ statusCode: resp.statusCode as I64; reason: resp.reason; wire: wire })
+	}
+
+	/// Processes a parsed `gb28181.SipRequest` (REGISTER/MESSAGE/NOTIFY/INVITE/ACK/BYE/OPTIONS)
+	/// directly through `gb28181.GbServer`, synchronizing device/catalog/stream state with `registry`.
+	pub fun HandleGbRequest(
+		var self,
+		reqIn: gb28181.SipRequest,
+		remoteAddr: String,
+		nowSec: I64,
+		var registry: media.StreamRegistry,
+	) -> gb28181.SipResponse ! core.HubError {
+		var req = reqIn
+		let fromHdr = req.Header("From") ?? ""
+		let devId = gb28181.ExtractDeviceIdFromHeader(fromHdr) ?? "gb_device"
+
+		match req.method {
+			.Register => {
+				// Backwards compatibility for legacy callers that omit `algorithm=` when answering SHA-256 Digest.
+				if self.legacyReplayAs401 && self.digestAlgorithm == .Sha256 {
+					if let .Some(authVal) = req.Header("Authorization") {
+						if !authVal.ToAsciiLower().Contains("algorithm=") {
+							req.SetHeader("Authorization", authVal + ", algorithm=SHA-256")
+						}
+					}
+				}
+				var resp = match self.gbServer.HandleRequest(req, remoteAddr, nowSec) {
+					.Ok(r) => r
+					.Err(e) => return .Err(MapGbErr(e))
+				}
+				if resp.statusCode == 200u16 {
+					self.devices.Set(
+						devId,
+						GbRegisteredDevice{ deviceId: devId; uri: req.uri; lastKeepaliveMs: nowSec * 1000 },
+					)
+				} else if self.legacyReplayAs401 && resp.statusCode == 403u16 {
+					// Legacy v0.2 callers expect 401 Unauthorized on Digest failure/replay
+					resp = gb28181.SipResponse.FromRequest(req, 401u16, "Unauthorized")
+					resp.SetHeader("X-Auth-Error", "replay_or_auth_failed")
+				}
+				.Ok(resp)
+			}
+			.Message => {
+				let lowBody = req.body.ToAsciiLower()
+				if lowBody.Contains("<!doctype") || lowBody.Contains("<!entity") {
+					return .Err(core.NewHubError(.XxeDetected, "media-hub: XXE blocked in GB28181 MESSAGE"))
+				}
+				if self.gbServer.GetDevice(devId).IsNone() {
+					return .Ok(gb28181.SipResponse.FromRequest(req, 403u16, "Forbidden"))
+				}
+				let resp = match self.gbServer.HandleRequest(req, remoteAddr, nowSec) {
+					.Ok(r) => r
+					.Err(e) => return .Err(MapGbErr(e))
+				}
+				if resp.statusCode == 200u16 {
+					if let .Some(dev) = self.devices.Get(devId) {
+						self.devices.Set(
+							devId,
+							GbRegisteredDevice{ deviceId: dev.deviceId; uri: dev.uri; lastKeepaliveMs: nowSec * 1000 },
+						)
+					}
+				}
+				.Ok(resp)
+			}
+			.Notify => {
+				let lowBody = req.body.ToAsciiLower()
+				if lowBody.Contains("<!doctype") || lowBody.Contains("<!entity") {
+					return .Err(core.NewHubError(.XxeDetected, "media-hub: XXE blocked in GB28181 NOTIFY"))
+				}
+				match self.gbServer.HandleRequest(req, remoteAddr, nowSec) {
+					.Ok(r) => .Ok(r)
+					.Err(e) => .Err(MapGbErr(e))
+				}
+			}
+			.Invite => {
+				if self.gbServer.GetDevice(devId).IsNone() {
+					return .Ok(gb28181.SipResponse.FromRequest(req, 403u16, "Forbidden"))
+				}
+				// Reclaim any closed sessions before checking capacity
+				let closedIds: List[String] = []
+				for cid, existing in self.sessions {
+					if existing.state == .Closed {
+						closedIds.Push(cid)
+					}
+				}
+				for cid in closedIds {
+					_ = self.sessions.Delete(cid)
+				}
+				let callId = req.CallId()
+				if !self.sessions.Has(callId) && self.sessions.Len() >= iot.MAX_REGISTERED_CAMERAS * 2 {
+					return .Ok(gb28181.SipResponse.FromRequest(req, 503u16, "Service Unavailable"))
+				}
+				let safeStreamId = SafeGbStreamId(devId)
+				try core.ValidateStreamId(safeStreamId)
+				let ssrc10 = "0100000001"
+				let sdp = match gb28181.BuildGbSdp(gb28181.GbSdp{
+					deviceId: devId
+					sessionType: .Play
+					ip: self.mediaRecvIp
+					port: self.mediaRecvPort
+					transport: .Udp
+					direction: "recvonly"
+					ssrc10: ssrc10
+				}) {
+					.Ok(s) => s
+					.Err(e) => return .Err(MapGbErr(e))
+				}
+				self.sessions.Set(callId, GbSipSession{
+					callId: callId
+					deviceId: devId
+					streamId: safeStreamId
+					ssrc10: ssrc10
+					state: .Inviting
+				})
+				var resp = gb28181.SipResponse.FromRequest(req, 200u16, "OK")
+				resp.SetHeader("Content-Type", "APPLICATION/SDP")
+				resp.body = sdp
+				.Ok(resp)
+			}
+			.Ack => {
+				let callId = req.CallId()
+				match self.sessions.Get(callId) {
+					.Some(sess) => {
+						if sess.state == .Inviting {
+							_ = try registry.GetOrCreate(sess.streamId)
+							self.sessions.Set(callId, GbSipSession{
+								callId: sess.callId
+								deviceId: sess.deviceId
+								streamId: sess.streamId
+								ssrc10: sess.ssrc10
+								state: .Streaming
+							})
+						}
+						.Ok(gb28181.SipResponse.FromRequest(req, 200u16, "OK"))
+					}
+					.None => .Ok(gb28181.SipResponse.FromRequest(req, 481u16, "Call/Transaction Does Not Exist"))
+				}
+			}
+			.Bye => {
+				let callId = req.CallId()
+				let hadLocal = self.sessions.Has(callId)
+				if hadLocal {
+					_ = self.sessions.Delete(callId)
+				}
+				let gbResp = match self.gbServer.HandleRequest(req, remoteAddr, nowSec) {
+					.Ok(r) => r
+					.Err(e) => return .Err(MapGbErr(e))
+				}
+				if hadLocal && gbResp.statusCode == 481u16 {
+					return .Ok(gb28181.SipResponse.FromRequest(req, 200u16, "OK"))
+				}
+				.Ok(gbResp)
+			}
+			_ => match self.gbServer.HandleRequest(req, remoteAddr, nowSec) {
+				.Ok(r) => .Ok(r)
+				.Err(e) => .Err(MapGbErr(e))
+			}
+		}
+	}
+
+	/// Processes raw SIP wire bytes via `gb28181.TryParseSipFrame` and `gb28181.GbServer`.
+	pub fun HandleSipRequest(
+		var self,
+		sipWire: Slice[U8],
+		nowMs: I64,
+		var registry: media.StreamRegistry,
+	) -> GbSipResponse ! core.HubError {
+		let frame = match gb28181.TryParseSipFrame(sipWire, gb28181.SipLimits.Default()) {
+			.Ok(f) => f
+			.Err(e) => return .Err(MapGbErr(e))
+		}
+		let req = match frame {
+			.Complete(.Request(r), _) => r
+			.Complete(.Response(_), _) => {
+				return .Err(core.NewHubError(.InvalidPacket, "media-hub: expected SIP request, got response"))
+			}
+			.Incomplete => return .Err(core.NewHubError(.InvalidPacket, "media-hub: incomplete SIP request frame"))
+		}
+		let resp = try self.HandleGbRequest(req, "127.0.0.1:5060", nowMs / 1000, var registry)
+		Gb28181SipServer.EncodeResponse(resp)
+	}
+}
