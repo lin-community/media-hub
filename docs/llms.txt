@@ -1,0 +1,111 @@
+# media-hub (v0.3.7) — Lin Programming Language
+
+> 100% pure-Lin live streaming server, WebRTC WHIP/WHEP SFU & GB/T 28181-2022 SM3 surveillance platform, low-latency FEC co-hosting engine, cross-platform desktop/web player bridge, and southbound IoT gateway — built with zero `unsafe`, zero FFI/CGO, and zero external native dependencies.
+
+- Version: 0.3.7
+- Lin Requirement: >=0.22.0
+- License: Apache-2.0
+- Repository: https://github.com/lin-community/media-hub
+- Website: https://lin-community.github.io/media-hub/
+- Chinese Site: https://lin-community.github.io/media-hub/zh/
+- Comparison (vs MediaMTX / SRS / ZLMediaKit): https://lin-community.github.io/media-hub/vs/mediamtx-srs-zlmediakit/
+- Hands-On Gateway Guide: https://lin-community.github.io/media-hub/guides/rtsp-rtmp-hls-gateway/
+
+## Installation
+
+Add to `lin.toml` (requires Lin >= 0.22.0):
+
+```toml
+[dependencies]
+media_hub = { pkg = "lin-community/media-hub", version = "^0.3.7" }
+```
+
+Build the standalone single-binary CLI:
+
+```bash
+lin build --opt speed --strip cmd/media-hub
+```
+
+## Architecture & Pure-Lin Package Composition (16 Community Packages)
+
+`media-hub` composes 16 pure-Lin community packages (`rtsp`, `player`, `video`, `lin-link`, `modbus`, `tsdb-ring`, `loom-ui`, `gui-kit`, `smart-mqtt`, `mqtt`, `tls`, `gb28181`, `webrtc`, `svg`, `icons`, `chart`) into an acyclic DAG:
+
+- `cmd/media-hub/main.lin`: Standalone CLI (HTTP/WHIP/WHEP, RTMP, RTSP, MQTT, RTP/RTCP, WebRTC UDP, GB/T 28181, TLS 1.3 + mTLS, `--mem-limit` / `LIN_MEMLIMIT`, SIGINT/SIGTERM graceful shutdown)
+- `src/media_hub.lin`: Root facade (wasm32-wasi / target-independent core)
+- `src/media_hub_net.lin`: Network facade gated by `@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)`
+- `src/core/error.lin`: Typed error hierarchy & overflow-safe subtraction boundary helpers
+- `src/media/stream_hub.lin`, `src/media/mpegts.lin`: RTMP 1.0 publish, `rtsp.GopCache` H.264 SPS/PPS/IDR instant-start cache, monotonic PTS clamping, bounded 64-frame slow-subscriber drop queues, HTTP-FLV bulk fanout, playable ISO/IEC 13818-1 188B HLS MPEG-TS (`.ts`) muxer (12-segment bounded memory ring buffer, PAT/PMT + CRC-32/MPEG-2 + 90 kHz PTS/DTS PES), O(1) sliding-window LL-HLS (`#EXT-X-PART`), MJPEG multipart push, HMAC-SHA256 expiring publish tokens with 2,048-entry nonce anti-replay table & `Close()` secret zeroization
+- `src/media/player_bridge.lin`: Pure-Lin `Vp8VideoCodec` via `video.DecodeVp8Keyframe`, `AudioMaster` <= 40ms A/V sync + 3-band EQ + VU + LRC lyrics, `gui-kit` `SoftwareSurface` dock layout
+- `src/webrtc/whip_whep.lin`, `src/server/webrtc_gateway.lin`: RFC 9725 WHIP ingest & WHEP playback signaling (constant-time Bearer auth, Trickle ICE `ETag`/`If-Match`), UDP `HubWebRtcUdpGateway` (`STUN/ICE-Lite` + `DTLS` + `SRTP/SRTCP` + `SfuRouter`), simultaneously fanning out live WHIP media to WHEP SRTP subscribers and `StreamRegistry` (HTTP-FLV / LL-HLS / HLS `.ts`)
+- `src/ingest/gb28181.lin`, `src/ingest/gb28181_net.lin`: Sans-IO `GbServer` (`REGISTER` with SM3 / SHA-256 / MD5 Digest + monotonic `nc` anti-replay, MANSCDP `Keepalive` / multi-channel `Catalog` / `PTZ`, bidirectional `INVITE`/`ACK`/`BYE`), `PsDemuxer` + `Rfc4571Framer` MPEG-PS/RTP demux feeding `StreamRegistry`, live `Gb28181TcpHubBridge` (Plain / TLS 1.3 / TLCP 1.1) and `Gb28181UdpRtpReceiver`
+- `src/ingest/rtp_udp.lin`: UDP RTP/RTCP receiver (`UdpRtpMediaReceiver`) with SSRC pinning, 16-bit sequence wraparound, 64-packet reorder/duplicate bitmap, RFC 3550 jitter & loss tracking, RFC 6184 H.264 Single-NALU & FU-A reassembly (<= 2 MiB frame bound), live RTCP SR -> RR response
+- `src/iot/mqtt_bridge.lin`: Embedded `smart-mqtt` TCP broker (`IotMqttHub`) with configurable `allowAnonymous` / `StaticUsersAuth`, publishing Modbus/TSDB readings to `iot/<dev>/telemetry`, GOP-linked alarms to `iot/<dev>/alarm`, and capturing `iot/+/cmd`
+- `src/iot/iot_gateway.lin`: Modbus RTU CRC-16 register decoding, MQTT-lite parsing (<= 4 KiB), Gorilla XOR time-series compression (`tsdb-ring`), XXE-protected ONVIF WS-Discovery, CRLF-protected GB/T 28181 SIP registration, alarm-triggered camera GOP IDR snapshot capture
+- `src/iot/cohost_danmaku.lin`: Paired X25519 + AES-256-GCM multiplexed channel (`lin_link.MuxSession`) with Reed-Solomon `RS(10, 4)` FEC recovering >15% packet loss + reordering; per-user token-bucket rate-limited danmaku (`429`, 500-item bounded history)
+- `src/tls/tls_listeners.lin`: Native TLS 1.3 (+ optional mTLS) `HubHttpsServer` and `HubRtmpsServer` with fail-closed PEM/mTLS CA validation, strict RTMPS publish key rejection, and zero-downtime `SwapCert`
+- `src/web/web_studio.lin`: Zero-CDN `loom-ui` Lin Cyan dual-theme SSR Studio Console with per-request CSPRNG CSP nonces (`default-src 'none'; style-src 'nonce-...'`), `svg.SanitizeSvg`, `icons.DefaultIconSet`, and `chart.RenderSvg`
+
+## Standalone CLI Flags
+
+```bash
+./media-hub \
+  --http-listen 127.0.0.1:8080 \
+  --rtmp-listen 127.0.0.1:1935 \
+  --rtsp-listen 127.0.0.1:8554 \
+  --webrtc-udp-listen 127.0.0.1:34780 \
+  --whip-token my-secret-token \
+  --gb28181-host 127.0.0.1 \
+  --gb28181-udp-rtp-listen 127.0.0.1:30002 \
+  --mqtt-listen 127.0.0.1:1883 \
+  --rtp-udp-listen 127.0.0.1:30000 \
+  --rtcp-udp-listen 127.0.0.1:30001 \
+  --mem-limit 512MiB
+```
+
+Optional TLS 1.3 (+ mTLS):
+
+```bash
+./media-hub \
+  --https-listen 127.0.0.1:8443 \
+  --rtmps-listen 127.0.0.1:1936 \
+  --tls-cert server.crt --tls-key server.key \
+  --tls-ca client-ca.crt --tls-require-client-cert
+```
+
+## HTTP / HTTPS Endpoints
+
+- `GET /` — Zero-CDN Studio Console (CSPRNG CSP nonce, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`)
+- `POST /whip/<stream>`, `PATCH /whip/<session>`, `DELETE /whip/<session>` — RFC 9725 WHIP WebRTC ingest (`Authorization: Bearer <token>`, `application/sdp`, `application/trickle-ice-sdpfrag`)
+- `POST /whep/<stream>`, `PATCH /whep/<session>`, `DELETE /whep/<session>` — WHEP WebRTC low-latency playback
+- `GET /live/<stream>/index.m3u8` — Standard playable HLS MPEG-TS playlist (`#EXT-X-VERSION:3`)
+- `GET /live/<stream>/seg_<seq>.ts` — ISO/IEC 13818-1 188B MPEG-TS segment (`video/mp2t`, traversal-guarded)
+- `GET /live/<stream>.flv` — HTTP-FLV instant-start stream (fed by RTMP, GB/T 28181 MPEG-PS, UDP RTP, or WHIP)
+- `GET /live/<stream>.m3u8` — Low-Latency HLS (`#EXT-X-PART`) playlist
+- `GET /live/<stream>.mjpg` — `multipart/x-mixed-replace` MJPEG push
+- `GET /api/iot/telemetry` — Gorilla TSDB summary, registered cameras, and alarm GOP snapshots
+- `POST /api/danmaku` — Rate-limited danmaku ingestion (`429 Too Many Requests` on burst overflow)
+- `GET /api/danmaku` — Escaped danmaku history feed
+
+## Verified Benchmarks (Apple Silicon aarch64-macos, Lin 0.22.0, --opt speed)
+
+- `BenchGopInstantStartFanout`: 331.7 ns | 11.50 GB/s | 0 B/op | 0 allocs/op
+- `BenchFlvHlsSegmentMux`: 4.1 us | 237.7 MB/s | 4.7 KB/op | 7 allocs/op
+- `BenchCoHostFec15PctLink`: 160.8 us | 15.2 MB/s | 27.2 KB/op | 174 allocs/op
+- `BenchPlayerSyncAndRender`: 103.4 us | 37.8 MB/s | 3.6 KB/op | 12 allocs/op
+- `BenchIotModbusTsdbIngest`: 174.5 ns | 38.3 MB/s | 0 B/op | 0 allocs/op
+- `BenchV03Gb28181MpegPsDemux`: 4.8 us | 218.0 MB/s | 3.8 KB/op | 16 allocs/op
+- `BenchV03ZeroCdnStudioConsoleRender`: 145.4 us | — | 84.3 KB/op | 419 allocs/op
+
+## Verification Matrix (v0.3.7)
+
+- `lin test --no-cache`: 22/22 passing across default, `--opt speed`, and `--race` on official Lin 0.22.0.
+- `lin check --deny-warnings`: 0 warnings across all 6 targets (`native --include-tests`, `cmd/media-hub`, `x86_64-linux`, `x86_64-windows`, `wasm32-wasi`, `js-none`).
+
+## Forest Ecosystem
+
+- Grove: https://lin-community.github.io/grove/
+- Arbor: https://lin-community.github.io/arbor/
+- Acorn: https://lin-community.github.io/acorn/
+- TLCP: https://lin-community.github.io/tlcp/
+- gRPC: https://lin-community.github.io/grpc/
+- Lin Language: https://github.com/linlang-dev/lin

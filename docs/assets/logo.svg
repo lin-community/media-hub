@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 32" fill="none">
+  <defs>
+    <linearGradient id="mh-bg" x1="2" y1="2" x2="34" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="55%" stop-color="#0891b2"/>
+      <stop offset="100%" stop-color="#0f766e"/>
+    </linearGradient>
+    <linearGradient id="mh-beam" x1="11" y1="10" x2="27" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0f2fe"/>
+      <stop offset="100%" stop-color="#5eead4"/>
+    </linearGradient>
+  </defs>
+  <rect x="1.5" y="1.5" width="33" height="29" rx="8" fill="url(#mh-bg)"/>
+  <path d="M9.5 11.2a6.8 6.8 0 0 0 0 9.6" stroke="#bae6fd" stroke-width="2" stroke-linecap="round" opacity="0.88"/>
+  <path d="M26.5 11.2a6.8 6.8 0 0 1 0 9.6" stroke="#99f6e4" stroke-width="2" stroke-linecap="round" opacity="0.88"/>
+  <path d="M14.2 10.6c0-.9.96-1.45 1.72-.98l8.1 5.02c.72.45.72 1.51 0 1.96l-8.1 5.02c-.76.47-1.72-.08-1.72-.98V10.6Z" fill="url(#mh-beam)"/>
+</svg>

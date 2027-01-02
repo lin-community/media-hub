@@ -1,0 +1,670 @@
+<!doctype html>
+<html lang="en" data-default-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>media-hub 0.3.7 · Pure-Lin Live Media, WebRTC SFU &amp; IoT Hub for Lin Programming Language</title>
+  <meta name="description" content="media-hub 0.3.7 for the Lin Programming Language (Lin Lang): 100% pure-Lin (0 unsafe, 0 FFI) live streaming server, WebRTC WHIP/WHEP SFU, GB/T 28181-2022 SM3 surveillance platform, playable HLS MPEG-TS (.ts), TLS 1.3 (+mTLS), FEC co-hosting, and embedded MQTT/Modbus/TSDB IoT hub.">
+  <link rel="canonical" href="https://lin-community.github.io/media-hub/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/media-hub/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/media-hub/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/media-hub/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="media-hub · Lin Programming Language">
+  <meta property="og:title" content="media-hub 0.3.7 · Pure-Lin Live Media, WebRTC SFU &amp; IoT Hub for Lin Lang">
+  <meta property="og:description" content="100% pure-Lin (0 unsafe, 0 FFI) single-binary streaming &amp; IoT hub composing 16 community packages: 11.50 GB/s GOP fanout, 237.7 MB/s HLS MPEG-TS mux, 218.0 MB/s GB/T 28181 MPEG-PS demux, WebRTC WHIP/WHEP SFU, TLS 1.3 + mTLS, and zero-CDN Studio Console.">
+  <meta property="og:url" content="https://lin-community.github.io/media-hub/">
+  <meta property="og:image" content="https://lin-community.github.io/media-hub/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="zh_CN">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="media-hub 0.3.7 · Pure-Lin Live Media, WebRTC SFU &amp; IoT Hub for Lin Programming Language">
+  <meta name="twitter:description" content="Zero-FFI, zero-unsafe live streaming &amp; IoT convergence server for Lin Lang: RTMP/RTMPS, RTSP, WebRTC WHIP/WHEP, playable HLS MPEG-TS, GB/T 28181 SM3, FEC co-hosting, and MQTT/Modbus/TSDB.">
+  <meta name="twitter:image" content="https://lin-community.github.io/media-hub/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "media-hub",
+    "alternateName": "media-hub for Lin Programming Language",
+    "applicationCategory": "MultimediaApplication",
+    "operatingSystem": "Linux, macOS, Windows, WebAssembly",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.3.7",
+    "codeRepository": "https://github.com/lin-community/media-hub",
+    "url": "https://lin-community.github.io/media-hub/",
+    "description": "100% pure-Lin live streaming server, WebRTC WHIP/WHEP SFU & GB/T 28181-2022 SM3 surveillance platform, low-latency FEC co-hosting engine, and southbound IoT gateway built with zero unsafe and zero FFI/CGO."
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg">
+  <link rel="preload" href="assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-tick" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h4m4 0h8M4 12h10m4 0h2M4 18h2m4 0h10"/><circle cx="10" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6C10 4.5 6 4 2 5v14c4-1 8-.5 10 1 2-1.5 6-2 10-1V5c-4-1-8-.5-10 1Zm0 0v14"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-signal" viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0 1 14.08 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01M1.42 9a16 16 0 0 1 21.16 0"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 1v5M15 1v5M9 18v5M15 18v5M1 9h5M1 15h5M18 9h5M18 15h5"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 3 14h7l-1 8 10-12h-7Z"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#topology">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="assets/logo.svg" width="32" height="28" alt="">
+        <span class="brand-word">media-hub</span>
+        <span class="brand-ver">v0.3.7</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="#topology">Topology Builder</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#protocols">Protocols</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="vs/mediamtx-srs-zlmediakit/">vs MediaMTX / SRS</a>
+        <a href="guides/rtsp-rtmp-hls-gateway/">Gateway Guide</a>
+        <a href="llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="zh/" aria-label="Switch to Chinese">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>中文</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn github-btn" href="https://github.com/lin-community/media-hub" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository" title="GitHub">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- HERO -->
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="hero-backdrop" aria-hidden="true">
+        <div class="hero-grid"></div>
+        <div class="hero-aura"></div>
+        <div class="hero-rail"></div>
+      </div>
+
+      <div class="container hero-inner">
+        <div class="hero-copy">
+          <div class="badge-row">
+            <span class="pill pill-pure">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span>v0.3.7 &middot; 100% Pure-Lin &middot; 0 unsafe &middot; 0 FFI</span>
+            </span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+
+          <h1 id="heroTitle">Pure-Lin Live Media, WebRTC SFU &amp; Industrial IoT Hub.</h1>
+
+          <p class="hero-lead">
+            A single-binary streaming and surveillance server for the <strong>Lin Programming Language</strong> composing 16 pure-Lin packages: RTMP/RTMPS, RTSP, WebRTC WHIP/WHEP SFU, playable HLS MPEG-TS (<code>.ts</code>), GB/T 28181-2022 SM3, Reed-Solomon FEC co-hosting, embedded <code>smart-mqtt</code>, Modbus/TSDB, and a zero-CDN CSP-nonce Studio Console.
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn primary" href="#topology">
+              <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>
+              <span>Configure Pipeline</span>
+            </a>
+            <a class="btn secondary-lg" href="guides/rtsp-rtmp-hls-gateway/">
+              <svg class="icon" aria-hidden="true"><use href="#i-book"></use></svg>
+              <span>Gateway Guide</span>
+            </a>
+            <button class="cmd-chip" type="button" data-copy="lin build --opt speed --strip cmd/media-hub" aria-label="Copy build command">
+              <span class="prompt">$</span>
+              <code>lin build --opt speed --strip cmd/media-hub</code>
+              <span class="cmd-copy-state" aria-hidden="true">
+                <svg class="icon icon-copy"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick"><use href="#i-tick"></use></svg>
+              </span>
+            </button>
+          </div>
+
+          <div class="kpi-strip" aria-label="Verified benchmarks and quality metrics">
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-cyan">11.50 GB/s</strong>
+              <span class="kpi-label">GOP Fanout (331.7 ns &middot; 0 alloc)</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-sky">237.7 MB/s</strong>
+              <span class="kpi-label">FLV &amp; 188B HLS MPEG-TS Mux</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-teal">218.0 MB/s</strong>
+              <span class="kpi-label">GB/T 28181 MPEG-PS Demux</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-amber">22/22 Pass</strong>
+              <span class="kpi-label">6 Targets &middot; 0 Warnings</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="hero-preview">
+          <div class="code-window hero-code-card">
+            <div class="window-head">
+              <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+              <div class="window-tabs" id="heroTabs" role="tablist" aria-label="Quickstart views">
+                <button type="button" class="win-tab active" role="tab" aria-selected="true" data-hero-tab="cli">Standalone CLI</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="tls">TLS 1.3 + mTLS</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="endpoints">HTTP Endpoints</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="toml">lin.toml</button>
+              </div>
+              <button class="copy-btn" id="heroCopyBtn" type="button">
+                <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                <span>Copy</span>
+              </button>
+            </div>
+            <pre class="code-body" id="heroCode" tabindex="0"></pre>
+            <div class="window-foot">
+              <span class="foot-tag" id="heroFootTag"></span>
+              <a class="foot-link" href="guides/rtsp-rtmp-hls-gateway/">
+                <span>Full walkthrough</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- INTERACTIVE MULTI-PROTOCOL TOPOLOGY & CLI BUILDER -->
+    <section id="topology" class="section alternate" aria-labelledby="topologyTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Interactive Product Proof</span>
+            <h2 id="topologyTitle">Multi-Protocol Topology &amp; CLI Builder</h2>
+            <p class="section-sub">Toggle ingest, security, surveillance, and IoT subsystems to inspect the active pipeline topology, exposed stream endpoints, and exact runnable <code>media-hub</code> CLI flags.</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn ghost" id="selectAllBtn" type="button">+ Enable All Converged</button>
+            <button class="btn secondary" id="resetBuilderBtn" type="button">Reset Broadcast</button>
+          </div>
+        </div>
+
+        <div class="builder-layout">
+          <div class="builder-controls">
+            <div class="control-block">
+              <div class="group-label">1. Select Deployment Profile</div>
+              <div class="preset-grid" id="presetButtons" role="radiogroup" aria-label="Deployment profile">
+                <button type="button" class="preset-card" data-preset="broadcast" role="radio" aria-checked="false">
+                  <div class="preset-top">
+                    <strong>Live Broadcast</strong>
+                    <span class="preset-tag">RTMP + RTSP + HLS</span>
+                  </div>
+                  <p>RTMP 1.0 &amp; RTSP ingest fanning out to HTTP-FLV, playable 188B HLS MPEG-TS, LL-HLS, and Studio Console.</p>
+                </button>
+                <button type="button" class="preset-card" data-preset="webrtc" role="radio" aria-checked="false">
+                  <div class="preset-top">
+                    <strong>WebRTC SFU + Edge</strong>
+                    <span class="preset-tag">WHIP / WHEP</span>
+                  </div>
+                  <p>Bearer-authenticated WHIP/WHEP HTTP signaling + UDP ICE-Lite/DTLS/SRTP SFU bridging directly into FLV/HLS.</p>
+                </button>
+                <button type="button" class="preset-card" data-preset="gb28181" role="radio" aria-checked="false">
+                  <div class="preset-top">
+                    <strong>GB/T 28181 Surveillance</strong>
+                    <span class="preset-tag">SM3 + MPEG-PS</span>
+                  </div>
+                  <p>GB/T 28181-2022 SM3 Digest SIP + RFC 4571/UDP MPEG-PS demux + UDP RTP/RTCP feeding playable HLS/FLV.</p>
+                </button>
+                <button type="button" class="preset-card active" data-preset="converged" role="radio" aria-checked="true">
+                  <div class="preset-top">
+                    <strong>Full Media + IoT + mTLS</strong>
+                    <span class="preset-tag">All 9 Modules</span>
+                  </div>
+                  <p>Every media, WebRTC, GB/T 28181, embedded MQTT/Modbus/TSDB, TLS 1.3 + mTLS, and Studio Console subsystem.</p>
+                </button>
+              </div>
+            </div>
+
+            <div class="control-block">
+              <div class="group-label">2. Toggle Active Subsystems &amp; Listeners</div>
+              <div class="chip-panel">
+                <div class="chip-row" id="protoChips"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="builder-output">
+            <div class="topo-card">
+              <div class="topo-head">
+                <strong>Active Pure-Lin Media &amp; IoT Pipeline</strong>
+                <span class="topo-count" id="topoCount">9 / 9 modules active</span>
+              </div>
+              <div class="topo-flow">
+                <div class="topo-col">
+                  <span class="topo-col-title">Ingest Plane</span>
+                  <div id="topoIngest"></div>
+                </div>
+                <div class="topo-arrow" aria-hidden="true">&rarr;</div>
+                <div class="topo-col core">
+                  <span class="topo-col-title">Core Engine</span>
+                  <div id="topoCore"></div>
+                </div>
+                <div class="topo-arrow" aria-hidden="true">&rarr;</div>
+                <div class="topo-col">
+                  <span class="topo-col-title">Egress &amp; Control</span>
+                  <div id="topoEgress"></div>
+                </div>
+              </div>
+              <div class="topo-endpoints" id="topoEndpoints"></div>
+            </div>
+
+            <div class="code-window">
+              <div class="window-head">
+                <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+                <span class="window-title">Launch Command (cmd/media-hub)</span>
+                <span class="window-pill">SIGINT/SIGTERM Graceful</span>
+                <button class="copy-btn" type="button" data-copy-target="cliOutput">
+                  <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                  <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                  <span>Copy</span>
+                </button>
+              </div>
+              <pre class="code-body" id="cliOutput" tabindex="0"></pre>
+            </div>
+
+            <div class="code-window compact">
+              <div class="window-head">
+                <span class="window-title">Active Endpoint Probes</span>
+                <button class="copy-btn" type="button" data-copy-target="curlOutput">
+                  <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                  <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                  <span>Copy</span>
+                </button>
+              </div>
+              <pre class="code-body" id="curlOutput" tabindex="0"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ARCHITECTURE & 16-PACKAGE COMPOSITION -->
+    <section id="architecture" class="section" aria-labelledby="archTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Acyclic Pure-Lin Architecture</span>
+            <h2 id="archTitle">Media, Surveillance &amp; Industrial IoT Unified in One Pure-Lin Binary</h2>
+            <p class="section-sub"><code>media-hub</code> composes 16 pure-Lin community packages with zero <code>unsafe</code>, zero FFI/CGO, and clean target isolation (<code>@file:When(BuildTarget.HAS_NET &amp;&amp; BuildTarget.HAS_THREADS)</code>) so core codecs and demuxers compile cleanly even on <code>wasm32-wasi</code> and <code>js-none</code>.</p>
+          </div>
+          <span class="pill pill-pure">16 Pure-Lin Packages &middot; 0 C Dependencies</span>
+        </div>
+
+        <div class="cards-grid">
+          <article class="feature-card">
+            <div class="card-top">
+              <div class="icon-badge"><svg class="icon"><use href="#i-signal"></use></svg></div>
+              <span class="card-metric">218.0 MB/s PS</span>
+            </div>
+            <h3>GB/T 28181-2022 SM3 Platform</h3>
+            <p>Sans-IO <code>GbServer</code> with SM3 / SHA-256 / MD5 Digest and monotonic <code>nc</code> anti-replay, MANSCDP Keepalive, multi-channel Catalog, PTZ, bidirectional INVITE/ACK/BYE, <code>PsDemuxer</code> + <code>Rfc4571Framer</code>, and live TCP/UDP bridges (Plain, TLS 1.3, TLCP 1.1).</p>
+            <div class="card-foot">
+              <span class="pkg-tag">lin-community/gb28181</span>
+              <span class="pkg-tag">src/ingest/gb28181*.lin</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="card-top">
+              <div class="icon-badge cyan"><svg class="icon"><use href="#i-bolt"></use></svg></div>
+              <span class="card-metric">RFC 9725 SFU</span>
+            </div>
+            <h3>WebRTC WHIP / WHEP SFU</h3>
+            <p>Constant-time Bearer-authenticated <code>/whip/&lt;stream&gt;</code> &amp; <code>/whep/&lt;stream&gt;</code> signaling with Trickle ICE <code>ETag</code>/<code>If-Match</code>, real UDP <code>HubWebRtcUdpGateway</code> (STUN/ICE-Lite + DTLS + SRTP/SRTCP + <code>SfuRouter</code>), fanning live media simultaneously to WHEP and FLV/HLS.</p>
+            <div class="card-foot">
+              <span class="pkg-tag">lin-community/webrtc</span>
+              <span class="pkg-tag">lin-community/rtsp</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="card-top">
+              <div class="icon-badge teal"><svg class="icon"><use href="#i-layers"></use></svg></div>
+              <span class="card-metric">11.50 GB/s GOP</span>
+            </div>
+            <h3>RTMP, HTTP-FLV &amp; Playable HLS .ts</h3>
+            <p>H.264 SPS/PPS/IDR GOP instant-start cache (<code>rtsp.GopCache</code>), monotonic PTS clamping, 64-frame bounded slow-subscriber drop queues, ISO/IEC 13818-1 188B MPEG-TS muxer (12-segment bounded memory ring, PAT/PMT + CRC-32/MPEG-2), O(1) LL-HLS (<code>#EXT-X-PART</code>), and MJPEG push.</p>
+            <div class="card-foot">
+              <span class="pkg-tag">src/media/stream_hub.lin</span>
+              <span class="pkg-tag">src/media/mpegts.lin</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="card-top">
+              <div class="icon-badge"><svg class="icon"><use href="#i-cpu"></use></svg></div>
+              <span class="card-metric">174.5 ns TSDB</span>
+            </div>
+            <h3>Southbound IoT &amp; Embedded MQTT</h3>
+            <p>Real embedded <code>smart-mqtt</code> TCP broker (<code>IotMqttHub</code>) with configurable auth, Modbus RTU CRC-16 register decoding, Gorilla XOR time-series compression (<code>tsdb-ring</code>), XXE-protected ONVIF WS-Discovery, and threshold alarms capturing the linked camera&apos;s latest GOP IDR snapshot.</p>
+            <div class="card-foot">
+              <span class="pkg-tag">smart-mqtt</span>
+              <span class="pkg-tag">modbus</span>
+              <span class="pkg-tag">tsdb-ring</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="card-top">
+              <div class="icon-badge amber"><svg class="icon"><use href="#i-lock"></use></svg></div>
+              <span class="card-metric">&gt;15% Loss FEC</span>
+            </div>
+            <h3>TLS 1.3/mTLS &amp; FEC Co-Hosting</h3>
+            <p>Native TLS 1.3 (+ optional mTLS) <code>HubHttpsServer</code> &amp; <code>HubRtmpsServer</code> with fail-closed PEM/CA checks and zero-downtime <code>SwapCert</code>, plus X25519 + AES-256-GCM <code>lin_link.MuxSession</code> with Reed-Solomon <code>RS(10, 4)</code> FEC and rate-limited danmaku (<code>429</code>).</p>
+            <div class="card-foot">
+              <span class="pkg-tag">lin-community/tls</span>
+              <span class="pkg-tag">lin-community/lin-link</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="card-top">
+              <div class="icon-badge teal"><svg class="icon"><use href="#i-shield"></use></svg></div>
+              <span class="card-metric">CSP Nonce SSR</span>
+            </div>
+            <h3>Zero-CDN Studio Console &amp; Player</h3>
+            <p><code>loom-ui</code> Lin Cyan dual-theme SSR console with per-request CSPRNG CSP nonces (<code>default-src 'none'</code>), <code>svg.SanitizeSvg</code>, inline <code>icons</code> &amp; <code>chart.RenderSvg</code> telemetry graphs, plus pure-Lin VP8 decoding, <code>AudioMaster</code> &le; 40 ms sync, and <code>gui-kit</code> viewport bridge.</p>
+            <div class="card-foot">
+              <span class="pkg-tag">loom-ui</span>
+              <span class="pkg-tag">svg / icons / chart</span>
+              <span class="pkg-tag">video / player / gui-kit</span>
+            </div>
+          </article>
+        </div>
+
+        <div class="arch-panel">
+          <div class="arch-panel-head">
+            <div>
+              <h3><code>src/</code> Acyclic DAG &amp; Cross-Target Compilation</h3>
+              <p>Target-independent protocol engines and demuxers live under <code>src/media_hub.lin</code>; OS socket servers are gated cleanly behind <code>BuildTarget.HAS_NET &amp;&amp; BuildTarget.HAS_THREADS</code>.</p>
+            </div>
+            <span class="pill">0 warnings across 6 targets</span>
+          </div>
+          <div class="arch-flow">
+            <div class="arch-stage">
+              <span class="stage-num">LAYER 0</span>
+              <strong>Core &amp; Facades</strong>
+              <p><code>core/error.lin</code>, <code>media_hub.lin</code> (wasm32-wasi/js-none safe), <code>media_hub_net.lin</code></p>
+            </div>
+            <div class="arch-stage">
+              <span class="stage-num">LAYER 1</span>
+              <strong>Media &amp; IoT Engines</strong>
+              <p><code>media/stream_hub.lin</code>, <code>media/mpegts.lin</code>, <code>media/player_bridge.lin</code>, <code>iot/*</code></p>
+            </div>
+            <div class="arch-stage">
+              <span class="stage-num">LAYER 2</span>
+              <strong>Signaling &amp; Ingest</strong>
+              <p><code>webrtc/whip_whep.lin</code>, <code>ingest/gb28181*.lin</code>, <code>ingest/rtp_udp.lin</code>, <code>web/web_studio.lin</code></p>
+            </div>
+            <div class="arch-stage highlight">
+              <span class="stage-num">LAYER 3</span>
+              <strong>Concurrent Listeners &amp; CLI</strong>
+              <p><code>server/server.lin</code>, <code>server/webrtc_gateway.lin</code>, <code>tls/tls_listeners.lin</code>, <code>cmd/media-hub/main.lin</code></p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- PROTOCOL & ENDPOINT MATRIX -->
+    <section id="protocols" class="section alternate" aria-labelledby="protoTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Protocol &amp; API Surface</span>
+            <h2 id="protoTitle">Complete Protocol Matrix</h2>
+            <p class="section-sub">Every ingress stream — whether RTMP, RTSP, WebRTC WHIP, GB/T 28181 MPEG-PS, or UDP RTP — converges into the same GOP-cached fanout fabric.</p>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">Domain</th>
+                <th scope="col">Protocols / Endpoints</th>
+                <th scope="col">Security &amp; Bounded Guards</th>
+                <th scope="col">Source Modules</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Live Ingest &amp; Fanout</strong></td>
+                <td>RTMP 1.0, RTMPS TLS 1.3, RTSP 1.0, <code>/live/&lt;id&gt;.flv</code>, <code>/live/&lt;id&gt;/index.m3u8</code>, <code>seg_&lt;seq&gt;.ts</code>, <code>/live/&lt;id&gt;.m3u8</code> (LL-HLS), <code>.mjpg</code></td>
+                <td>HMAC-SHA256 expiring publish tokens (2,048-entry replay table + <code>Close()</code> zeroization), RTSP SHA-256 Digest <code>nc</code> anti-replay, strict path traversal &amp; stream ID regex <code>^[A-Za-z0-9_-]{1,64}$</code>, 64-frame queue bound</td>
+                <td><code>src/media/stream_hub.lin</code>, <code>src/media/mpegts.lin</code></td>
+              </tr>
+              <tr>
+                <td><strong>WebRTC WHIP / WHEP</strong></td>
+                <td><code>POST/PATCH/DELETE /whip/&lt;stream&gt;</code>, <code>/whep/&lt;stream&gt;</code>, Trickle ICE <code>application/trickle-ice-sdpfrag</code>, UDP STUN/ICE-Lite + DTLS + SRTP/SRTCP SFU</td>
+                <td>Constant-time Bearer token authentication, ICE-Lite anti-amplification before DTLS handshake, <code>ETag</code>/<code>If-Match</code> session control</td>
+                <td><code>src/webrtc/whip_whep.lin</code>, <code>src/server/webrtc_gateway.lin</code></td>
+              </tr>
+              <tr>
+                <td><strong>GB/T 28181-2022</strong></td>
+                <td>SIP <code>REGISTER</code>/<code>INVITE</code>/<code>ACK</code>/<code>BYE</code>, MANSCDP <code>Keepalive</code>/<code>Catalog</code>/<code>PTZ</code>, RFC 4571 TCP &amp; UDP MPEG-PS/RTP</td>
+                <td>SM3 / SHA-256 / MD5 Digest + monotonic <code>nc</code> anti-replay, XXE (<code>&lt;!DOCTYPE</code>/<code>&lt;!ENTITY</code>) &amp; CRLF rejection, Plain / TLS 1.3 / TLCP 1.1 transport</td>
+                <td><code>src/ingest/gb28181.lin</code>, <code>src/ingest/gb28181_net.lin</code></td>
+              </tr>
+              <tr>
+                <td><strong>UDP RTP/RTCP Media</strong></td>
+                <td>RFC 3550 RTP/RTCP UDP sockets, RFC 6184 H.264 Single-NALU &amp; FU-A reassembly, live RTCP SR &rarr; RR feedback</td>
+                <td>SSRC pinning, 16-bit sequence wraparound, 64-packet reorder/duplicate bitmap, <code>&lt;= 2 MiB</code> frame cap, subtraction overflow checks</td>
+                <td><code>src/ingest/rtp_udp.lin</code></td>
+              </tr>
+              <tr>
+                <td><strong>IoT &amp; Co-Hosting</strong></td>
+                <td>Embedded <code>smart-mqtt</code> TCP broker (<code>iot/&lt;dev&gt;/telemetry</code>, <code>iot/&lt;dev&gt;/alarm</code>, <code>iot/+/cmd</code>), Modbus RTU CRC-16, Gorilla TSDB, <code>GET /api/iot/telemetry</code>, <code>/api/danmaku</code>, RS(10,4) FEC</td>
+                <td>Configurable MQTT auth (<code>allowAnonymous</code> / <code>StaticUsersAuth</code>), MQTT-lite <code>&lt;= 4 KiB</code> bound, X25519 + AES-256-GCM co-host channel, <code>429</code> token-bucket danmaku + 500-item cap</td>
+                <td><code>src/iot/mqtt_bridge.lin</code>, <code>src/iot/iot_gateway.lin</code>, <code>src/iot/cohost_danmaku.lin</code></td>
+              </tr>
+              <tr>
+                <td><strong>TLS 1.3 &amp; Studio UI</strong></td>
+                <td><code>HubHttpsServer</code>, <code>HubRtmpsServer</code>, <code>GET /</code> Zero-CDN <code>loom-ui</code> + <code>svg</code>/<code>icons</code>/<code>chart</code> Console</td>
+                <td>Fail-closed PEM/mTLS CA validation, zero-downtime <code>SwapCert</code>, strict RTMPS key rejection, per-request CSPRNG CSP nonces, <code>svg.SanitizeSvg</code>, <code>X-Frame-Options: DENY</code></td>
+                <td><code>src/tls/tls_listeners.lin</code>, <code>src/web/web_studio.lin</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- VERIFIED BENCHMARKS & SECURITY -->
+    <section id="benchmarks" class="section" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Measured on Apple Silicon (aarch64-macos)</span>
+            <h2 id="benchTitle">Verified Benchmarks &amp; Hardening Matrix</h2>
+            <p class="section-sub">Measured with official <code>Lin 0.22.0</code> using <code>lin bench --opt speed --time 100ms --samples 3 .</code> — every number below comes directly from the <code>v0.3.7</code> README benchmark table.</p>
+          </div>
+        </div>
+
+        <div class="bench-kpi-grid">
+          <div class="bench-kpi">
+            <code>BenchGopInstantStartFanout</code>
+            <strong>331.7 <small>ns</small></strong>
+            <span>11.50 GB/s throughput &middot; 0 B/op &middot; 0 allocs/op</span>
+          </div>
+          <div class="bench-kpi">
+            <code>BenchFlvHlsSegmentMux</code>
+            <strong>4.1 <small>us</small></strong>
+            <span>237.7 MB/s &middot; 4.7 KB/op &middot; 7 allocs/op</span>
+          </div>
+          <div class="bench-kpi">
+            <code>BenchV03Gb28181MpegPsDemux</code>
+            <strong>4.8 <small>us</small></strong>
+            <span>218.0 MB/s &middot; 3.8 KB/op &middot; 16 allocs/op</span>
+          </div>
+          <div class="bench-kpi">
+            <code>BenchIotModbusTsdbIngest</code>
+            <strong>174.5 <small>ns</small></strong>
+            <span>38.3 MB/s &middot; 0 B/op &middot; 0 allocs/op</span>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">Benchmark</th>
+                <th scope="col" class="num">0.3.7 Median</th>
+                <th scope="col" class="num">Throughput</th>
+                <th scope="col" class="num">B/op</th>
+                <th scope="col" class="num">allocs/op</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>BenchGopInstantStartFanout</code></td><td class="num">331.7 ns</td><td class="num">11.50 GB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchFlvHlsSegmentMux</code></td><td class="num">4.1 us</td><td class="num">237.7 MB/s</td><td class="num">4.7 KB</td><td class="num">7</td></tr>
+              <tr><td><code>BenchCoHostFec15PctLink</code></td><td class="num">160.8 us</td><td class="num">15.2 MB/s</td><td class="num">27.2 KB</td><td class="num">174</td></tr>
+              <tr><td><code>BenchPlayerSyncAndRender</code></td><td class="num">103.4 us</td><td class="num">37.8 MB/s</td><td class="num">3.6 KB</td><td class="num">12</td></tr>
+              <tr><td><code>BenchIotModbusTsdbIngest</code></td><td class="num">174.5 ns</td><td class="num">38.3 MB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchV03Gb28181MpegPsDemux</code></td><td class="num">4.8 us</td><td class="num">218.0 MB/s</td><td class="num">3.8 KB</td><td class="num">16</td></tr>
+              <tr><td><code>BenchV03ZeroCdnStudioConsoleRender</code></td><td class="num">145.4 us</td><td class="num">&mdash;</td><td class="num">84.3 KB</td><td class="num">419</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="security-grid">
+          <div class="sec-card">
+            <h3>Verification Matrix (v0.3.7)</h3>
+            <ul class="check-list">
+              <li><strong>Tests (<code>lin test --no-cache</code>):</strong> <code>22/22</code> passing across default, <code>--opt speed</code>, and <code>--race</code> on official <code>Lin 0.22.0</code>.</li>
+              <li><strong>Live E2E Loopbacks:</strong> TCP GB/T 28181 SM3 + RFC 4571 MPEG-PS, HTTP + UDP WebRTC WHIP&rarr;WHEP + FLV fanout, protocol/DoS/concurrency torture suite, and zero-CDN CSP-nonce console E2E.</li>
+              <li><strong>6-Target Static Gate (<code>lin check --deny-warnings</code>):</strong> <code>0</code> warnings across <code>native --include-tests</code>, <code>cmd/media-hub</code>, <code>x86_64-linux</code>, <code>x86_64-windows</code>, <code>wasm32-wasi</code>, and <code>js-none</code>.</li>
+            </ul>
+          </div>
+          <div class="sec-card">
+            <h3>Security &amp; Honest Operational Notes</h3>
+            <ul class="check-list">
+              <li><strong>Zero <code>unsafe</code> / Zero FFI:</strong> No <code>std.ffi</code>, <code>@Extern</code>, <code>@Link</code>, or <code>unsafe</code> blocks anywhere in <code>src/</code> or <code>cmd/</code>.</li>
+              <li><strong>Transport Scope:</strong> HTTPS/RTMPS listeners focus on TLS 1.3 (+mTLS), while <code>Gb28181TcpHubBridge</code> accepts <code>gb28181.ServerTransportSecurity</code> (Plain, TLS 1.3, and TLCP 1.1).</li>
+              <li><strong>Bounded Memory:</strong> The playable HLS MPEG-TS ring buffer stays bounded in memory (<code>12</code> segments), slow subscribers cap at <code>64</code> frames, and GC soft ceiling is configurable via <code>--mem-limit</code> / <code>LIN_MEMLIMIT</code>.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RESOURCES & GUIDES -->
+    <section id="resources" class="section alternate" aria-labelledby="resTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Guides, Comparisons &amp; AI Docs</span>
+            <h2 id="resTitle">Explore Further</h2>
+          </div>
+        </div>
+        <div class="resources-grid">
+          <article class="resource-card">
+            <div class="icon-badge"><svg class="icon"><use href="#i-layers"></use></svg></div>
+            <h3>vs MediaMTX, SRS &amp; ZLMediaKit</h3>
+            <p>Honest architectural comparison covering memory safety, zero-FFI deployment, GB/T 28181 SM3, WebRTC WHIP/WHEP, IoT convergence, and trade-offs.</p>
+            <div class="resource-actions">
+              <a class="text-link" href="vs/mediamtx-srs-zlmediakit/"><span>Read comparison</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+            </div>
+          </article>
+
+          <article class="resource-card">
+            <div class="icon-badge teal"><svg class="icon"><use href="#i-book"></use></svg></div>
+            <h3>RTSP / RTMP / WHIP / GB28181 Gateway Guide</h3>
+            <p>Step-by-step commands to ingest RTMP, RTSP, WebRTC WHIP, and GB/T 28181 streams and fan out playable HLS <code>.ts</code>, HTTP-FLV, WHEP, TLS 1.3/mTLS, and IoT telemetry.</p>
+            <div class="resource-actions">
+              <a class="text-link" href="guides/rtsp-rtmp-hls-gateway/"><span>Open guide</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+            </div>
+          </article>
+
+          <article class="resource-card">
+            <div class="icon-badge cyan"><svg class="icon"><use href="#i-code"></use></svg></div>
+            <h3>llms.txt &amp; Chinese Edition</h3>
+            <p>Structured plain-text reference for coding agents and full static Chinese documentation for <code>media-hub 0.3.7</code>.</p>
+            <div class="resource-actions">
+              <a class="text-link" href="llms.txt"><span>Open llms.txt</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+              <a class="text-link" href="zh/"><span>简体中文主页</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="footer-brand" href="#top">
+        <img src="assets/logo.svg" alt="" width="28" height="24">
+        <div>
+          <strong>media-hub 0.3.7</strong>
+          <span>100% Pure-Lin &middot; 0 unsafe &middot; 0 FFI &middot; Apache-2.0 &middot; Lin &ge; 0.22.0</span>
+        </div>
+      </a>
+      <div class="footer-cols">
+        <nav class="footer-links" aria-label="Site links">
+          <a href="zh/">中文</a>
+          <a href="vs/mediamtx-srs-zlmediakit/">vs MediaMTX / SRS / ZLMediaKit</a>
+          <a href="guides/rtsp-rtmp-hls-gateway/">Gateway Guide</a>
+          <a href="llms.txt">llms.txt</a>
+          <a href="https://github.com/lin-community/media-hub" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </nav>
+        <nav class="footer-links" aria-label="Lin Forest Ecosystem">
+          <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a>
+          <a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a>
+          <a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a>
+          <a href="https://lin-community.github.io/tlcp/" target="_blank" rel="noopener noreferrer">TLCP</a>
+          <a href="https://lin-community.github.io/grpc/" target="_blank" rel="noopener noreferrer">gRPC</a>
+          <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a>
+        </nav>
+      </div>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="index.js"></script>
+</body>
+</html>

@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en" data-default-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>RTSP, RTMP, WHIP &amp; GB/T 28181 to HLS MPEG-TS Gateway Guide · media-hub 0.3.7 for Lin Lang</title>
+  <meta name="description" content="Hands-on Lin Programming Language (Lin Lang) guide for running media-hub 0.3.7: ingest RTMP/RTMPS, RTSP, WebRTC WHIP, UDP RTP, and GB/T 28181-2022 SM3 streams and fan out playable HLS MPEG-TS (.ts), LL-HLS, HTTP-FLV, WHEP, TLS 1.3 + mTLS, and MQTT/Modbus/TSDB telemetry.">
+  <link rel="canonical" href="https://lin-community.github.io/media-hub/guides/rtsp-rtmp-hls-gateway/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/media-hub/guides/rtsp-rtmp-hls-gateway/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/media-hub/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/media-hub/guides/rtsp-rtmp-hls-gateway/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="media-hub · Lin Programming Language">
+  <meta property="og:title" content="Hands-On Gateway Guide: RTSP, RTMP, WHIP &amp; GB/T 28181 to Playable HLS MPEG-TS">
+  <meta property="og:description" content="Build and launch media-hub 0.3.7 for Lin Programming Language with HTTP-FLV, 188B HLS MPEG-TS (.ts), LL-HLS, WebRTC WHIP/WHEP, GB/T 28181 SM3, TLS 1.3/mTLS, and IoT telemetry.">
+  <meta property="og:url" content="https://lin-community.github.io/media-hub/guides/rtsp-rtmp-hls-gateway/">
+  <meta property="og:image" content="https://lin-community.github.io/media-hub/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="RTSP, RTMP, WHIP &amp; GB/T 28181 Gateway Guide · media-hub 0.3.7 for Lin Lang">
+  <meta name="twitter:description" content="Step-by-step Lin Programming Language guide for multi-protocol live ingest, HLS MPEG-TS, WebRTC WHIP/WHEP, TLS 1.3/mTLS, and IoT telemetry.">
+  <meta name="twitter:image" content="https://lin-community.github.io/media-hub/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "RTSP, RTMP, WHIP & GB/T 28181 to Playable HLS MPEG-TS Gateway Guide",
+    "description": "Hands-on operational guide for building and running media-hub 0.3.7 in the Lin Programming Language.",
+    "url": "https://lin-community.github.io/media-hub/guides/rtsp-rtmp-hls-gateway/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "media-hub",
+      "softwareVersion": "0.3.7",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/media-hub",
+      "url": "https://lin-community.github.io/media-hub/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/logo.svg" width="32" height="28" alt="">
+        <span class="brand-word">media-hub</span>
+        <span class="brand-ver">v0.3.7</span>
+      </a>
+      <nav class="main-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/mediamtx-srs-zlmediakit/">vs MediaMTX / SRS</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="../../zh/" aria-label="Switch to Chinese">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>中文</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">media-hub</a>
+          <span>/</span>
+          <span>Guides</span>
+        </div>
+
+        <h1>RTSP, RTMP, WHIP &amp; GB/T 28181 to Playable HLS MPEG-TS Gateway Guide</h1>
+        <p class="subpage-lead">
+          Deploy a single pure-Lin <strong>media-hub 0.3.7</strong> binary in the <strong>Lin Programming Language</strong> that ingests RTMP, RTSP, WebRTC WHIP, UDP RTP, and GB/T 28181-2022 SM3 feeds, serves HTTP-FLV, playable ISO/IEC 13818-1 HLS MPEG-TS (<code>.ts</code>), LL-HLS, and WHEP, and terminates TLS 1.3 (+mTLS) alongside embedded MQTT/Modbus/TSDB telemetry.
+        </p>
+
+        <h2>1. Install as a Library or Build the Standalone CLI</h2>
+        <p>Requires <strong>Lin <code>&gt;=0.22.0</code></strong>. To embed <code>media-hub</code> in a Lin project, declare it in <code>lin.toml</code>:</p>
+        <pre class="subpage-pre"><code>[dependencies]
+media_hub = { pkg = "lin-community/media-hub", version = "^0.3.7" }</code></pre>
+        <p>Or compile the standalone single-binary server from the repository root with zero external C libraries:</p>
+        <pre class="subpage-pre"><code>lin build --opt speed --strip cmd/media-hub</code></pre>
+
+        <h2>2. Launch the Multi-Protocol Media &amp; IoT Gateway</h2>
+        <p>
+          Start HTTP (Studio Console, WHIP/WHEP signaling, HTTP-FLV, playable HLS <code>.ts</code>, LL-HLS, MJPEG, Danmaku, IoT APIs), RTMP 1.0, RTSP 1.0, WebRTC UDP media plane, GB/T 28181 SM3 SIP/RTP, embedded <code>smart-mqtt</code>, and UDP RTP/RTCP in one command:
+        </p>
+        <pre class="subpage-pre"><code>./media-hub \
+  --http-listen 127.0.0.1:8080 \
+  --rtmp-listen 127.0.0.1:1935 \
+  --rtsp-listen 127.0.0.1:8554 \
+  --webrtc-udp-listen 127.0.0.1:34780 \
+  --whip-token my-secret-token \
+  --gb28181-host 127.0.0.1 \
+  --gb28181-udp-rtp-listen 127.0.0.1:30002 \
+  --mqtt-listen 127.0.0.1:1883 \
+  --rtp-udp-listen 127.0.0.1:30000 \
+  --rtcp-udp-listen 127.0.0.1:30001 \
+  --mem-limit 512MiB</code></pre>
+        <p>
+          The binary prints a single <code>MEDIA_HUB_READY ...</code> line with every active bound socket and registers pure-Lin OS <code>SIGINT</code>/<code>SIGTERM</code> graceful shutdown automatically. You can also set the GC soft memory ceiling via the <code>LIN_MEMLIMIT</code> environment variable.
+        </p>
+
+        <h2>3. Ingest &amp; Fanout Endpoints (HTTP-FLV, Playable HLS .ts, LL-HLS &amp; WHEP)</h2>
+        <p>
+          Streams ingested via RTMP, RTSP, WebRTC WHIP, GB/T 28181 MPEG-PS (<code>gb_live</code> / <code>gb_udp_live</code>), or UDP RTP (<code>demo</code>) are seeded into <code>rtsp.GopCache</code> (H.264 SPS/PPS/IDR instant-start, measured at <code>11.50 GB/s</code> with <code>0 B/op</code>) and fanned out simultaneously across every egress format:
+        </p>
+        <ul>
+          <li><code>GET /</code> &mdash; Zero-CDN <code>loom-ui</code> + <code>svg</code>/<code>icons</code>/<code>chart</code> Studio Console with per-request CSPRNG CSP nonces (<code>default-src 'none'; style-src 'nonce-...'</code>), <code>X-Frame-Options: DENY</code>, and <code>X-Content-Type-Options: nosniff</code>.</li>
+          <li><code>POST /whip/&lt;stream&gt;</code>, <code>PATCH /whip/&lt;session&gt;</code>, <code>DELETE /whip/&lt;session&gt;</code> &mdash; RFC 9725 WHIP ingest with <code>Authorization: Bearer &lt;token&gt;</code>, <code>application/sdp</code>, and Trickle ICE (<code>application/trickle-ice-sdpfrag</code>).</li>
+          <li><code>POST /whep/&lt;stream&gt;</code>, <code>PATCH /whep/&lt;session&gt;</code>, <code>DELETE /whep/&lt;session&gt;</code> &mdash; WHEP low-latency SRTP playback over UDP <code>SfuRouter</code>.</li>
+          <li><code>GET /live/&lt;stream&gt;/index.m3u8</code> &amp; <code>GET /live/&lt;stream&gt;/seg_&lt;seq&gt;.ts</code> &mdash; Standard playable HLS MPEG-TS playlist (<code>#EXT-X-VERSION:3</code>) and 188-byte ISO/IEC 13818-1 TS segments (<code>video/mp2t</code>, strict filename traversal guard, <code>12</code>-segment bounded memory ring buffer).</li>
+          <li><code>GET /live/&lt;stream&gt;.flv</code> &mdash; Instant-start HTTP-FLV stream with bounded <code>64</code>-frame slow-subscriber drop queues.</li>
+          <li><code>GET /live/&lt;stream&gt;.m3u8</code> &amp; <code>GET /live/&lt;stream&gt;.mjpg</code> &mdash; O(1) sliding-window LL-HLS (<code>#EXT-X-PART</code>) and <code>multipart/x-mixed-replace</code> MJPEG push.</li>
+        </ul>
+
+        <h2>4. Enable Native TLS 1.3 (+ Optional mTLS) for HTTPS &amp; RTMPS</h2>
+        <p>
+          Both <code>HubHttpsServer</code> and <code>HubRtmpsServer</code> run pure-Lin TLS 1.3 (via <code>lin-community/tls</code>) with fail-closed PEM/CA validation, strict RTMPS publish key rejection (no demo fallback), and zero-downtime certificate hot-swap (<code>SwapCert</code>):
+        </p>
+        <pre class="subpage-pre"><code>./media-hub \
+  --https-listen 127.0.0.1:8443 \
+  --rtmps-listen 127.0.0.1:1936 \
+  --tls-cert server.crt --tls-key server.key \
+  --tls-ca client-ca.crt --tls-require-client-cert</code></pre>
+        <div class="callout">
+          <strong>GB/T 28181 Transport Note:</strong> While HTTPS and RTMPS listeners target TLS 1.3 (+mTLS), <code>Gb28181TcpHubBridge</code> accepts <code>gb28181.ServerTransportSecurity</code> supporting Plain TCP, TLS 1.3, and Chinese commercial <strong>TLCP 1.1</strong> alongside SM3 / SHA-256 Digest authentication with monotonic <code>nc</code> anti-replay.
+        </div>
+
+        <h2>5. Inspect IoT Telemetry, Alarm GOP Snapshots &amp; Rate-Limited Danmaku</h2>
+        <p>
+          When <code>--mqtt-listen 127.0.0.1:1883</code> is enabled, the embedded <code>smart-mqtt</code> TCP broker (<code>IotMqttHub</code>) publishes Modbus RTU / Gorilla TSDB readings to <code>iot/&lt;dev&gt;/telemetry</code>, routes GOP-linked threshold alarms to <code>iot/&lt;dev&gt;/alarm</code>, and captures control commands on <code>iot/+/cmd</code>:
+        </p>
+        <pre class="subpage-pre"><code># Query Gorilla TSDB summary, registered cameras, and alarm GOP snapshots
+curl -s http://127.0.0.1:8080/api/iot/telemetry
+
+# Post and read escaped danmaku (per-user token-bucket returns 429 on burst overflow)
+curl -X POST -d "stream=demo&amp;user=ops&amp;text=camera-online" http://127.0.0.1:8080/api/danmaku
+curl -s http://127.0.0.1:8080/api/danmaku</code></pre>
+
+        <h2>6. Verify Locally Before Shipping</h2>
+        <pre class="subpage-pre"><code>lin check --deny-warnings
+lin test --no-cache
+lin bench --opt speed --time 100ms --samples 3 .</code></pre>
+        <p>
+          On official <code>Lin 0.22.0</code>, <code>media-hub 0.3.7</code> passes <code>22/22</code> tests (default, <code>--opt speed</code>, and <code>--race</code>) and achieves <code>0</code> warnings across all 6 compilation targets (<code>native --include-tests</code>, <code>cmd/media-hub</code>, <code>x86_64-linux</code>, <code>x86_64-windows</code>, <code>wasm32-wasi</code>, and <code>js-none</code>).
+        </p>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="footer-brand" href="../../">
+        <img src="../../assets/logo.svg" alt="" width="28" height="24">
+        <div>
+          <strong>media-hub 0.3.7</strong>
+          <span>100% Pure-Lin &middot; 0 unsafe &middot; 0 FFI &middot; Apache-2.0 &middot; Lin &ge; 0.22.0</span>
+        </div>
+      </a>
+      <div class="footer-cols">
+        <nav class="footer-links" aria-label="Site links">
+          <a href="../../">Home</a>
+          <a href="../../zh/">中文</a>
+          <a href="../../vs/mediamtx-srs-zlmediakit/">vs MediaMTX / SRS / ZLMediaKit</a>
+          <a href="../../llms.txt">llms.txt</a>
+          <a href="https://github.com/lin-community/media-hub" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </nav>
+        <nav class="footer-links" aria-label="Lin Forest Ecosystem">
+          <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a>
+          <a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a>
+          <a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a>
+          <a href="https://lin-community.github.io/tlcp/" target="_blank" rel="noopener noreferrer">TLCP</a>
+          <a href="https://lin-community.github.io/grpc/" target="_blank" rel="noopener noreferrer">gRPC</a>
+          <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a>
+        </nav>
+      </div>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="../../index.js"></script>
+</body>
+</html>
