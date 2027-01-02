@@ -21,65 +21,27 @@ pub enum HubErrorKind {
 }
 
 def HubErrorKind: Eq, ToString {
-	pub fun Eq(self, other: HubErrorKind) -> Bool {
+	fun Code(self) -> U8 {
 		match self {
-			.InvalidConfig => match other {
-				.InvalidConfig => true
-				_ => false
-			}
-			.InvalidStreamId => match other {
-				.InvalidStreamId => true
-				_ => false
-			}
-			.StreamNotFound => match other {
-				.StreamNotFound => true
-				_ => false
-			}
-			.LimitExceeded => match other {
-				.LimitExceeded => true
-				_ => false
-			}
-			.AuthFailed => match other {
-				.AuthFailed => true
-				_ => false
-			}
-			.ReplayDetected => match other {
-				.ReplayDetected => true
-				_ => false
-			}
-			.RateLimited => match other {
-				.RateLimited => true
-				_ => false
-			}
-			.CodecFailed => match other {
-				.CodecFailed => true
-				_ => false
-			}
-			.LinkFailed => match other {
-				.LinkFailed => true
-				_ => false
-			}
-			.IotFailed => match other {
-				.IotFailed => true
-				_ => false
-			}
-			.InvalidPacket => match other {
-				.InvalidPacket => true
-				_ => false
-			}
-			.XxeDetected => match other {
-				.XxeDetected => true
-				_ => false
-			}
-			.HeaderInjection => match other {
-				.HeaderInjection => true
-				_ => false
-			}
-			.ServerError => match other {
-				.ServerError => true
-				_ => false
-			}
+			.InvalidConfig => 0u8
+			.InvalidStreamId => 1u8
+			.StreamNotFound => 2u8
+			.LimitExceeded => 3u8
+			.AuthFailed => 4u8
+			.ReplayDetected => 5u8
+			.RateLimited => 6u8
+			.CodecFailed => 7u8
+			.LinkFailed => 8u8
+			.IotFailed => 9u8
+			.InvalidPacket => 10u8
+			.XxeDetected => 11u8
+			.HeaderInjection => 12u8
+			.ServerError => 13u8
 		}
+	}
+
+	pub fun Eq(self, other: HubErrorKind) -> Bool {
+		self.Code() == other.Code()
 	}
 
 	pub fun ToString(self) -> String {
@@ -114,6 +76,7 @@ def HubError: ToString {
 	}
 }
 
+@Cold
 pub fun NewHubError(kind: HubErrorKind, message: String) -> HubError {
 	HubError{ kind: kind; message: message }
 }

@@ -2,15 +2,15 @@ English | [简体中文](README.zh-CN.md)
 
 # media-hub
 
-A 100% pure-Lin live streaming server, WebRTC WHIP/WHEP SFU & GB/T 28181-2022 SM3 surveillance platform, low-latency FEC co-hosting engine, cross-platform desktop/web player bridge, and southbound IoT gateway (`v0.3.4`) — built with **zero `unsafe`**, **zero FFI/CGO**, and **zero external native dependencies**.
+A 100% pure-Lin live streaming server, WebRTC WHIP/WHEP SFU & GB/T 28181-2022 SM3 surveillance platform, low-latency FEC co-hosting engine, cross-platform desktop/web player bridge, and southbound IoT gateway (`v0.3.7`) — built with **zero `unsafe`**, **zero FFI/CGO**, and **zero external native dependencies**.
 
 ## Installation
 
-Requires **Lin `>=0.22.0-rc.1`**.
+Requires **Lin `>=0.22.0`**.
 
 ```toml
 [dependencies]
-media_hub = { pkg = "lin-community/media-hub", version = "^0.3.4" }
+media_hub = { pkg = "lin-community/media-hub", version = "^0.3.7" }
 ```
 
 ## Directory Layout (`src/` Acyclic DAG)
@@ -98,24 +98,24 @@ Optional TLS 1.3 (+ mTLS):
 - **Auth & Anti-Replay**: GB/T 28181-2022 SM3/SHA-256 Digest with monotonic `nc` anti-replay, constant-time WHIP/WHEP Bearer auth & ICE-Lite anti-amplification before DTLS, constant-time HMAC-SHA256 publish tokens (no length oracle) with bounded nonce replay table (`2,048` entries) and explicit secret zeroization (`Close()`), RTSP SHA-256 Digest `nc` anti-replay, strict RTMPS publish key rejection, and configurable MQTT authentication.
 - **Zero-CDN XSS/SSRF/Injection Defense**: Per-request CSPRNG CSP nonces (`default-src 'none'; style-src 'nonce-...'`), `svg.SanitizeSvg` stripping `<script>`/`<foreignObject>`/`on*`/external `href`, strict stream ID allowlist (`^[A-Za-z0-9_-]{1,64}$`), XXE rejection (`<!DOCTYPE`/`<!ENTITY`) on ONVIF & GB/T 28181 XML, CRLF rejection on SIP/MQTT headers, bounded subscriber queues (`64` frames), bounded danmaku history (`500` items), and per-user token-bucket `429` throttling.
 
-## Benchmarks (`lin bench --opt speed --samples 5 --time 200ms .`)
+## Benchmarks (`lin bench --opt speed --time 100ms --samples 3 .`)
 
-Measured on Apple Silicon (`aarch64-macos`) with official `Lin 0.22.0-rc.1` (`--opt speed`):
+Measured on Apple Silicon (`aarch64-macos`) with official `Lin 0.22.0` (`--opt speed`):
 
-| Benchmark | `0.3.3` Median | `0.3.4` Median | Throughput (`0.3.4`) | B/op (`0.3.3 -> 0.3.4`) | allocs/op (`0.3.3 -> 0.3.4`) |
-|---|---|---|---|---|---|
-| `BenchGopInstantStartFanout` | `549.4 ns` | **`424.9 ns`** (`1.29×`) | **`8.98 GB/s`** | **`0 B -> 0 B`** | **`0 -> 0`** |
-| `BenchFlvHlsSegmentMux` | `8.6 us` | **`4.8 us`** (`1.79×`) | **`205.2 MB/s`** | **`12.4 KB -> 4.7 KB`** | **`11 -> 7`** |
-| `BenchCoHostFec15PctLink` | `163.7 us` | `207.5 us` | `11.8 MB/s` | `33.9 KB -> 27.6 KB` | `182 -> 176` |
-| `BenchPlayerSyncAndRender` | `98.9 us` | `138.4 us` | `28.2 MB/s` | `4.9 KB -> 3.4 KB` | `16 -> 11` |
-| `BenchIotModbusTsdbIngest` | `226.6 ns` | `265.4 ns` | `25.2 MB/s` | **`0 B -> 0 B`** | **`0 -> 0`** |
-| `BenchV03Gb28181MpegPsDemux` | `5.4 us` | `6.9 us` | `150.9 MB/s` | `11.0 KB -> 3.7 KB` | `18 -> 16` |
-| `BenchV03ZeroCdnStudioConsoleRender` | `405.7 us` | **`177.4 us`** (`2.29×`) | — | **`183.6 KB -> 85.3 KB`** | **`1509 -> 437`** |
+| Benchmark | `0.3.7` Median | Throughput (`0.3.7`) | B/op | allocs/op |
+|---|---|---|---|---|
+| `BenchGopInstantStartFanout` | `331.7 ns` | `11.50 GB/s` | `0 B` | `0` |
+| `BenchFlvHlsSegmentMux` | `4.1 us` | `237.7 MB/s` | `4.7 KB` | `7` |
+| `BenchCoHostFec15PctLink` | `160.8 us` | `15.2 MB/s` | `27.2 KB` | `174` |
+| `BenchPlayerSyncAndRender` | `103.4 us` | `37.8 MB/s` | `3.6 KB` | `12` |
+| `BenchIotModbusTsdbIngest` | `174.5 ns` | `38.3 MB/s` | `0 B` | `0` |
+| `BenchV03Gb28181MpegPsDemux` | `4.8 us` | `218.0 MB/s` | `3.8 KB` | `16` |
+| `BenchV03ZeroCdnStudioConsoleRender` | `145.4 us` | — | `84.3 KB` | `419` |
 
-## Verification Matrix (v0.3.4)
+## Verification Matrix (v0.3.7)
 
-- **Tests (`lin test --no-cache`)**: `22/22` passing across `--opt none` and `--race` on official `Lin 0.22.0-rc.1` (including live TCP GB/T 28181 SM3 + RFC 4571 MPEG-PS E2E, live HTTP + UDP WebRTC WHIP->WHEP + FLV fanout E2E, protocol/DoS/concurrency torture suite, and zero-CDN CSP-nonce `svg`/`icons`/`chart` console E2E).
-- **Multi-Target `lin check --deny-warnings`**: `0` warnings across all 6 targets (`native --include-tests`, `cmd/media-hub`, `x86_64-linux --include-tests`, `x86_64-windows --include-tests`, `wasm32-wasi --include-tests`, and `js-none --include-tests`).
+- **Tests (`lin test --no-cache`)**: `22/22` passing across default, `--opt speed`, and `--race` on official `Lin 0.22.0` (including live TCP GB/T 28181 SM3 + RFC 4571 MPEG-PS E2E, live HTTP + UDP WebRTC WHIP->WHEP + FLV fanout E2E, protocol/DoS/concurrency torture suite, and zero-CDN CSP-nonce `svg`/`icons`/`chart` console E2E).
+- **Multi-Target `lin check --deny-warnings`**: `0` warnings across all 6 targets (`native --include-tests`, `cmd/media-hub`, `x86_64-linux`, `x86_64-windows`, `wasm32-wasi`, and `js-none`).
 
 ## Honest Notes
 

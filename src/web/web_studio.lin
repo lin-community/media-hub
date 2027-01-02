@@ -6,6 +6,7 @@ import chart
 import icons
 import loom_ui
 import std.hash
+import std.json
 import std.rand
 import std.strings
 import svg
@@ -368,68 +369,56 @@ pub fun RenderTelemetryJson(
 	cameras: Slice[iot.RegisteredCamera],
 	alarms: Slice[iot.AlarmEvent],
 ) -> String {
-	var sb = StringBuilder.WithCapacity(512)
-	sb.Append(#"{"totalPoints":"#)
-	sb.AppendI64(summary.totalPoints)
-	sb.Append(#","lastValue":"#)
-	sb.AppendF64(summary.lastValue)
-	sb.Append(#","minValue":"#)
-	sb.AppendF64(summary.minValue)
-	sb.Append(#","maxValue":"#)
-	sb.AppendF64(summary.maxValue)
-	sb.Append(#","avgValue":"#)
-	sb.AppendF64(summary.avgValue)
-	sb.Append(#","cameraCount":"#)
-	sb.AppendI64(cameras.Len())
-	sb.Append(#","alarmCount":"#)
-	sb.AppendI64(alarms.Len())
-	sb.Append(#","alarms":["#)
+	var enc = json.Encoder.WithCapacity(256 + alarms.Len() * 96)
+	_ = enc.BeginStruct("Telemetry", 8)
+	_ = enc.WriteFieldI64(0, "totalPoints", summary.totalPoints)
+	_ = enc.WriteFieldF64(1, "lastValue", summary.lastValue)
+	_ = enc.WriteFieldF64(2, "minValue", summary.minValue)
+	_ = enc.WriteFieldF64(3, "maxValue", summary.maxValue)
+	_ = enc.WriteFieldF64(4, "avgValue", summary.avgValue)
+	_ = enc.WriteFieldI64(5, "cameraCount", cameras.Len())
+	_ = enc.WriteFieldI64(6, "alarmCount", alarms.Len())
+	_ = enc.WriteFieldKey(7, "alarms")
+	_ = enc.BeginSeq(alarms.Len())
 	var i: I64 = 0
 	for i < alarms.Len() {
-		if i > 0 {
-			sb.Append(",")
-		}
 		let a = alarms[i]
-		sb.Append(#"{"tsMs":"#)
-		sb.AppendI64(a.tsMs)
-		sb.Append(#","sensorId":""#)
-		core.EscapeJsonStringInto(var sb, a.sensorId)
-		sb.Append(#"","value":"#)
-		sb.AppendF64(a.value)
-		sb.Append(#","snapshotBytes":"#)
-		sb.AppendI64(a.snapshotBytes)
-		sb.Append("}")
+		_ = enc.BeginSeqElem(i)
+		_ = enc.BeginStruct("Alarm", 4)
+		_ = enc.WriteFieldI64(0, "tsMs", a.tsMs)
+		_ = enc.WriteFieldString(1, "sensorId", a.sensorId)
+		_ = enc.WriteFieldF64(2, "value", a.value)
+		_ = enc.WriteFieldI64(3, "snapshotBytes", a.snapshotBytes)
+		_ = enc.EndStruct()
 		i += 1
 	}
-	sb.Append("]}")
-	sb.Build()
+	_ = enc.EndSeq()
+	_ = enc.EndStruct()
+	enc.Finish()
 }
 
 /// Renders `/api/danmaku` JSON response with strictly escaped strings.
 pub fun RenderDanmakuJson(danmaku: iot.DanmakuHub) -> String {
-	var sb = StringBuilder.WithCapacity(512)
-	sb.Append(#"{"count":"#)
-	sb.AppendI64(danmaku.history.Len())
-	sb.Append(#","rejectedFloodCount":"#)
-	sb.AppendI64(danmaku.rejectedFloodCount)
-	sb.Append(#","items":["#)
+	let n = danmaku.history.Len()
+	var enc = json.Encoder.WithCapacity(128 + n * 96)
+	_ = enc.BeginStruct("DanmakuFeed", 3)
+	_ = enc.WriteFieldI64(0, "count", n)
+	_ = enc.WriteFieldI64(1, "rejectedFloodCount", danmaku.rejectedFloodCount)
+	_ = enc.WriteFieldKey(2, "items")
+	_ = enc.BeginSeq(n)
 	var i: I64 = 0
-	for i < danmaku.history.Len() {
-		if i > 0 {
-			sb.Append(",")
-		}
+	for i < n {
 		let m = danmaku.history[i]
-		sb.Append(#"{"id":"#)
-		sb.AppendU64(m.id)
-		sb.Append(#","streamId":""#)
-		core.EscapeJsonStringInto(var sb, m.streamId)
-		sb.Append(#"","user":""#)
-		core.EscapeJsonStringInto(var sb, m.user)
-		sb.Append(#"","text":""#)
-		core.EscapeJsonStringInto(var sb, m.safeHtmlText)
-		sb.Append("\"}")
+		_ = enc.BeginSeqElem(i)
+		_ = enc.BeginStruct("DanmakuItem", 4)
+		_ = enc.WriteFieldU64(0, "id", m.id)
+		_ = enc.WriteFieldString(1, "streamId", m.streamId)
+		_ = enc.WriteFieldString(2, "user", m.user)
+		_ = enc.WriteFieldString(3, "text", m.safeHtmlText)
+		_ = enc.EndStruct()
 		i += 1
 	}
-	sb.Append("]}")
-	sb.Build()
+	_ = enc.EndSeq()
+	_ = enc.EndStruct()
+	enc.Finish()
 }

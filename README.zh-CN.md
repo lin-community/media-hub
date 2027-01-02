@@ -2,15 +2,15 @@
 
 # media-hub
 
-100% 纯 Lin 实现的直播推拉流服务器、WebRTC WHIP/WHEP SFU 与 GB/T 28181-2022 国密 SM3 视频监控平台、低延迟 15% 丢包 FEC 连麦引擎、跨端播放器桥接与南向 IoT 网关（`v0.3.4`）——**零 `unsafe`**、**零 FFI/CGO**、**零外部原生依赖**。
+100% 纯 Lin 实现的直播推拉流服务器、WebRTC WHIP/WHEP SFU 与 GB/T 28181-2022 国密 SM3 视频监控平台、低延迟 15% 丢包 FEC 连麦引擎、跨端播放器桥接与南向 IoT 网关（`v0.3.7`）——**零 `unsafe`**、**零 FFI/CGO**、**零外部原生依赖**。
 
 ## 安装
 
-要求 **Lin `>=0.22.0-rc.1`**。
+要求 **Lin `>=0.22.0`**。
 
 ```toml
 [dependencies]
-media_hub = { pkg = "lin-community/media-hub", version = "^0.3.4" }
+media_hub = { pkg = "lin-community/media-hub", version = "^0.3.7" }
 ```
 
 ## 分层目录结构（`src/` 无环 DAG）
@@ -96,24 +96,24 @@ lin build --opt speed --strip cmd/media-hub
 - **鉴权与防重放**：GB/T 28181-2022 国密 SM3/SHA-256 Digest 单调 `nc` 防重放、恒定时间 WHIP/WHEP Bearer 鉴权与 DTLS 前 ICE-Lite 防放大验证、恒定时间 HMAC-SHA256 推流令牌（无长度侧信道）与有界 nonce 防重放表（`2,048` 条）及显式密钥清零（`Close()`）、RTSP SHA-256 Digest `nc` 防重放、非法 RTMPS 推流密钥直接拒收与可配置 MQTT 认证。
 - **零 CDN XSS/SSRF/注入防护**：每次请求动态 CSPRNG CSP Nonce（`default-src 'none'; style-src 'nonce-...'`）、`svg.SanitizeSvg` 剥离 `<script>`/`<foreignObject>`/`on*`/外部 `href`、严格流 ID 白名单（`^[A-Za-z0-9_-]{1,64}$`）、ONVIF 与 GB/T 28181 XML 防 XXE（拦截 `<!DOCTYPE`/`<!ENTITY`）、SIP/MQTT 防 CRLF 头注入、慢订阅者有界丢帧队列（`64` 帧）、弹幕历史上限（`500` 条）与按用户令牌桶 `429` 限流。
 
-## 基准测试（`lin bench --opt speed --samples 5 --time 200ms .`）
+## 基准测试（`lin bench --opt speed --time 100ms --samples 3 .`）
 
-测试环境：Apple Silicon（`aarch64-macos`），官方 `Lin 0.22.0-rc.1`（`--opt speed`）：
+测试环境：Apple Silicon（`aarch64-macos`），官方 `Lin 0.22.0`（`--opt speed`）：
 
-| 基准项 | `0.3.3` 中位数 | `0.3.4` 中位数 | 吞吐量（`0.3.4`） | B/op（`0.3.3 -> 0.3.4`） | allocs/op（`0.3.3 -> 0.3.4`） |
-|---|---|---|---|---|---|
-| `BenchGopInstantStartFanout` | `549.4 ns` | **`424.9 ns`**（`1.29×`） | **`8.98 GB/s`** | **`0 B -> 0 B`** | **`0 -> 0`** |
-| `BenchFlvHlsSegmentMux` | `8.6 us` | **`4.8 us`**（`1.79×`） | **`205.2 MB/s`** | **`12.4 KB -> 4.7 KB`** | **`11 -> 7`** |
-| `BenchCoHostFec15PctLink` | `163.7 us` | `207.5 us` | `11.8 MB/s` | `33.9 KB -> 27.6 KB` | `182 -> 176` |
-| `BenchPlayerSyncAndRender` | `98.9 us` | `138.4 us` | `28.2 MB/s` | `4.9 KB -> 3.4 KB` | `16 -> 11` |
-| `BenchIotModbusTsdbIngest` | `226.6 ns` | `265.4 ns` | `25.2 MB/s` | **`0 B -> 0 B`** | **`0 -> 0`** |
-| `BenchV03Gb28181MpegPsDemux` | `5.4 us` | `6.9 us` | `150.9 MB/s` | `11.0 KB -> 3.7 KB` | `18 -> 16` |
-| `BenchV03ZeroCdnStudioConsoleRender` | `405.7 us` | **`177.4 us`**（`2.29×`） | — | **`183.6 KB -> 85.3 KB`** | **`1509 -> 437`** |
+| 基准项 | `0.3.7` 中位数 | 吞吐量（`0.3.7`） | B/op | allocs/op |
+|---|---|---|---|---|
+| `BenchGopInstantStartFanout` | `331.7 ns` | `11.50 GB/s` | `0 B` | `0` |
+| `BenchFlvHlsSegmentMux` | `4.1 us` | `237.7 MB/s` | `4.7 KB` | `7` |
+| `BenchCoHostFec15PctLink` | `160.8 us` | `15.2 MB/s` | `27.2 KB` | `174` |
+| `BenchPlayerSyncAndRender` | `103.4 us` | `37.8 MB/s` | `3.6 KB` | `12` |
+| `BenchIotModbusTsdbIngest` | `174.5 ns` | `38.3 MB/s` | `0 B` | `0` |
+| `BenchV03Gb28181MpegPsDemux` | `4.8 us` | `218.0 MB/s` | `3.8 KB` | `16` |
+| `BenchV03ZeroCdnStudioConsoleRender` | `145.4 us` | — | `84.3 KB` | `419` |
 
-## 验证矩阵（v0.3.4）
+## 验证矩阵（v0.3.7）
 
-- **测试矩阵（`lin test --no-cache`）**：官方 `Lin 0.22.0-rc.1` 下 `--opt none` 与 `--race` 全部 `22/22` 通过（覆盖真实 TCP GB/T 28181 国密 SM3 + RFC 4571 MPEG-PS 端到端回环、真实 HTTP + UDP WebRTC WHIP->WHEP + FLV 分发端到端回环、协议/DoS/并发压力测试套件，以及零 CDN CSP-Nonce `svg`/`icons`/`chart` 导播台端到端验证）。
-- **多目标静态检查（`lin check --deny-warnings`）**：6 个目标全部 `0` 警告（`native --include-tests`、`cmd/media-hub`、`x86_64-linux --include-tests`、`x86_64-windows --include-tests`、`wasm32-wasi --include-tests`、`js-none --include-tests`）。
+- **测试矩阵（`lin test --no-cache`）**：官方 `Lin 0.22.0` 下默认、`--opt speed` 与 `--race` 全部 `22/22` 通过（覆盖真实 TCP GB/T 28181 国密 SM3 + RFC 4571 MPEG-PS 端到端回环、真实 HTTP + UDP WebRTC WHIP->WHEP + FLV 分发端到端回环、协议/DoS/并发压力测试套件，以及零 CDN CSP-Nonce `svg`/`icons`/`chart` 导播台端到端验证）。
+- **多目标静态检查（`lin check --deny-warnings`）**：6 个目标全部 `0` 警告（`native --include-tests`、`cmd/media-hub`、`x86_64-linux`、`x86_64-windows`、`wasm32-wasi`、`js-none`）。
 
 ## 诚实说明
 

@@ -6,6 +6,13 @@ import std.testing
 import std.time
 import std.strings
 
+fun IsHubErr[T](res: T ! HubError, expected: HubErrorKind) -> Bool {
+	match res {
+		.Ok(_) => false
+		.Err(e) => e.kind == expected
+	}
+}
+
 @Test
 fun TestStreamHubRingWraparoundTokenReplayAndCoHostEdgeCases(t: ^testing.Test) {
 	// 1) LL-HLS sliding-window O(1) ring wraparound (push > MAX_HLS_SEGMENTS * 2 keyframes)

@@ -7,13 +7,6 @@ import std.net
 import std.testing
 import std.strings
 
-fun IsHubErr[T](res: T ! HubError, expected: HubErrorKind) -> Bool {
-	match res {
-		.Ok(_) => false
-		.Err(e) => e.kind == expected
-	}
-}
-
 fun TestWriteAllTcp(var conn: net.TcpStream, data: Slice[U8]) -> Bool {
 	var off: I64 = 0
 	let n = data.Len()

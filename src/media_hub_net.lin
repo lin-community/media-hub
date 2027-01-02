@@ -1,38 +1,25 @@
 //! Network-enabled root facade exports for `media-hub` (`HAS_NET && HAS_THREADS`).
-//!
-//! WORKAROUND(lin): `SEM031` is fixed in `0.22.0-rc.2`; keep `pub alias` until `lin semver-check`
-//! stops emitting false `SV022` when migrating `pub alias` -> `pub import`.
 
 @file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 
-import media_hub.ingest
-import media_hub.iot
-import media_hub.server
-import media_hub.tls as hub_tls
+pub import media_hub.ingest {
+	UdpRtpMediaReceiver
+	Gb28181BridgeStats
+	Gb28181BridgeConfig
+	Gb28181TcpHubBridge
+	Gb28181UdpRtpStats
+	Gb28181UdpRtpReceiver
+}
 
-// --- ingest (network) ---
-pub alias UdpRtpMediaReceiver = ingest.UdpRtpMediaReceiver
-pub alias Gb28181BridgeStats = ingest.Gb28181BridgeStats
-pub alias Gb28181BridgeConfig = ingest.Gb28181BridgeConfig
-pub alias Gb28181TcpHubBridge = ingest.Gb28181TcpHubBridge
-pub alias Gb28181UdpRtpStats = ingest.Gb28181UdpRtpStats
-pub alias Gb28181UdpRtpReceiver = ingest.Gb28181UdpRtpReceiver
+pub import media_hub.iot { MAX_MQTT_CONTROL_LOG; MqttControlCommand; IotMqttConfig; IotMqttHub }
 
-// --- iot (network) ---
-pub alias MAX_MQTT_CONTROL_LOG = iot.MAX_MQTT_CONTROL_LOG
-pub alias MqttControlCommand = iot.MqttControlCommand
-pub alias IotMqttConfig = iot.IotMqttConfig
-pub alias IotMqttHub = iot.IotMqttHub
+pub import media_hub.server {
+	HubServerConfig
+	HubState
+	HubServer
+	HubWebRtcUdpGateway
+	SocketAddrToStunAddr
+	StunAddrToSocketAddr
+}
 
-// --- server ---
-pub alias HubServerConfig = server.HubServerConfig
-pub alias HubState = server.HubState
-pub alias HubServer = server.HubServer
-pub alias HubWebRtcUdpGateway = server.HubWebRtcUdpGateway
-pub alias SocketAddrToStunAddr = server.SocketAddrToStunAddr
-pub alias StunAddrToSocketAddr = server.StunAddrToSocketAddr
-
-// --- tls ---
-pub alias HubTlsConfig = hub_tls.HubTlsConfig
-pub alias HubHttpsServer = hub_tls.HubHttpsServer
-pub alias HubRtmpsServer = hub_tls.HubRtmpsServer
+pub import media_hub.tls { HubTlsConfig; HubHttpsServer; HubRtmpsServer }

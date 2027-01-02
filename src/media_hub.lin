@@ -9,123 +9,111 @@
 //! - `media_hub.server`: concurrent HTTP/WHIP/WHEP/RTMP/RTSP & WebRTC UDP gateway (`HAS_NET && HAS_THREADS`)
 //! - `media_hub.ingest`: UDP RTP/RTCP receiver and `gb28181` SIP/SM3/Catalog/INVITE & MPEG-PS/RTP bridge
 //! - `media_hub.tls`: native TLS 1.3 (+mTLS) HTTPS and RTMPS listeners (`HAS_NET && HAS_THREADS`)
-//!
-//! WORKAROUND(lin): `SEM031` is fixed in `0.22.0-rc.2` (native `pub import media_hub.*` builds & passes
-//! 22/22 tests + `--race`), but `lin semver-check` currently reports 109 false `SV022` breaking
-//! errors when migrating `pub alias` -> `pub import`; keep `pub alias` until `semver-check` aligns.
 
-import media_hub.core as hub_core
-import media_hub.ingest
-import media_hub.iot
-import media_hub.media
-import media_hub.web
-import media_hub.webrtc as hub_webrtc
+pub import media_hub.core {
+	HubErrorKind
+	HubError
+	NewHubError
+	HasBytes
+	ValidateStreamId
+	EscapeJsonStringInto
+	EscapeJsonString
+	HubHexLower
+	HubFnv1a64
+	ParseU64Dec
+}
 
-// --- core ---
-pub alias HubErrorKind = hub_core.HubErrorKind
-pub alias HubError = hub_core.HubError
-pub alias NewHubError = hub_core.NewHubError
-pub alias HasBytes = hub_core.HasBytes
-pub alias ValidateStreamId = hub_core.ValidateStreamId
-pub alias EscapeJsonStringInto = hub_core.EscapeJsonStringInto
-pub alias EscapeJsonString = hub_core.EscapeJsonString
-pub alias HubHexLower = hub_core.HubHexLower
-pub alias HubFnv1a64 = hub_core.HubFnv1a64
-pub alias ParseU64Dec = hub_core.ParseU64Dec
+pub import media_hub.media {
+	TS_PACKET_SIZE
+	TS_SYNC_BYTE
+	TS_PID_PAT
+	TS_PID_PMT
+	TS_PID_H264_VIDEO
+	TS_PID_AAC_AUDIO
+	TS_STREAM_TYPE_H264
+	TS_STREAM_TYPE_AAC
+	MAX_TS_SEGMENT_BYTES
+	MAX_STREAMS
+	MAX_SUBSCRIBERS_PER_STREAM
+	MAX_SUB_QUEUE_FRAMES
+	MAX_HLS_SEGMENTS
+	MAX_USED_TOKEN_NONCES
+	MpegTsMuxer
+	PublishTokenAuth
+	MediaSample
+	StreamSubscriber
+	LlHlsPart
+	LlHlsSegment
+	LiveStream
+	StreamRegistry
+	Vp8VideoCodec
+	DesktopPlayerConsole
+	Crc32Mpeg2
+	ValidateTsSegmentFileName
+	MuxGopToMpegTsSegment
+	EncodeRgbaToVp8Packet
+	PackRgbaBytesToU32Into
+}
 
-// --- media ---
-pub alias TS_PACKET_SIZE = media.TS_PACKET_SIZE
-pub alias TS_SYNC_BYTE = media.TS_SYNC_BYTE
-pub alias TS_PID_PAT = media.TS_PID_PAT
-pub alias TS_PID_PMT = media.TS_PID_PMT
-pub alias TS_PID_H264_VIDEO = media.TS_PID_H264_VIDEO
-pub alias TS_PID_AAC_AUDIO = media.TS_PID_AAC_AUDIO
-pub alias TS_STREAM_TYPE_H264 = media.TS_STREAM_TYPE_H264
-pub alias TS_STREAM_TYPE_AAC = media.TS_STREAM_TYPE_AAC
-pub alias MAX_TS_SEGMENT_BYTES = media.MAX_TS_SEGMENT_BYTES
+pub import media_hub.ingest {
+	MAX_UDP_RTP_PACKET_BYTES
+	MAX_RTP_REORDER_WINDOW
+	MAX_MPEG_PS_BYTES
+	MAX_MPEG_PS_PACKETS
+	RtpSessionStats
+	RtpReceiverSession
+	DemuxedPsFrame
+	GbRtpPsIngestBridge
+	GbSipDialogState
+	GbRegisteredDevice
+	GbSipSession
+	GbSipResponse
+	Gb28181SipServer
+	SplitAnnexBNalus
+	DemuxMpegPs
+	IngestMpegPsToStream
+	BuildMpegPsVideoPack
+}
 
-pub alias MAX_STREAMS = media.MAX_STREAMS
-pub alias MAX_SUBSCRIBERS_PER_STREAM = media.MAX_SUBSCRIBERS_PER_STREAM
-pub alias MAX_SUB_QUEUE_FRAMES = media.MAX_SUB_QUEUE_FRAMES
-pub alias MAX_HLS_SEGMENTS = media.MAX_HLS_SEGMENTS
-pub alias MAX_USED_TOKEN_NONCES = media.MAX_USED_TOKEN_NONCES
+pub import media_hub.iot {
+	MAX_REGISTERED_CAMERAS
+	MAX_ALARM_EVENTS
+	MAX_MQTT_TELEMETRY_BYTES
+	COHOST_STREAM_MEDIA
+	COHOST_STREAM_CONTROL
+	MAX_TRACKED_DANMAKU_USERS
+	MAX_DANMAKU_HISTORY
+	MAX_DANMAKU_TEXT_BYTES
+	RegisteredCamera
+	AlarmEvent
+	TelemetrySummary
+	MqttLiteTelemetry
+	IotGateway
+	CoHostFecLink
+	DanmakuMsg
+	DanmakuHub
+	BuildModbusRtuHoldingResponse
+	ParseMqttLitePublish
+}
 
-pub alias MpegTsMuxer = media.MpegTsMuxer
-pub alias PublishTokenAuth = media.PublishTokenAuth
-pub alias MediaSample = media.MediaSample
-pub alias StreamSubscriber = media.StreamSubscriber
-pub alias LlHlsPart = media.LlHlsPart
-pub alias LlHlsSegment = media.LlHlsSegment
-pub alias LiveStream = media.LiveStream
-pub alias StreamRegistry = media.StreamRegistry
-pub alias Vp8VideoCodec = media.Vp8VideoCodec
-pub alias DesktopPlayerConsole = media.DesktopPlayerConsole
+pub import media_hub.webrtc {
+	WebRtcHubConfig
+	WebRtcHubStats
+	WebRtcPacketOutcome
+	WebRtcHubAdapter
+}
 
-pub alias Crc32Mpeg2 = media.Crc32Mpeg2
-pub alias ValidateTsSegmentFileName = media.ValidateTsSegmentFileName
-pub alias MuxGopToMpegTsSegment = media.MuxGopToMpegTsSegment
-pub alias EncodeRgbaToVp8Packet = media.EncodeRgbaToVp8Packet
-pub alias PackRgbaBytesToU32Into = media.PackRgbaBytesToU32Into
-
-// --- ingest ---
-pub alias MAX_UDP_RTP_PACKET_BYTES = ingest.MAX_UDP_RTP_PACKET_BYTES
-pub alias MAX_RTP_REORDER_WINDOW = ingest.MAX_RTP_REORDER_WINDOW
-pub alias MAX_MPEG_PS_BYTES = ingest.MAX_MPEG_PS_BYTES
-pub alias MAX_MPEG_PS_PACKETS = ingest.MAX_MPEG_PS_PACKETS
-
-pub alias RtpSessionStats = ingest.RtpSessionStats
-pub alias RtpReceiverSession = ingest.RtpReceiverSession
-pub alias DemuxedPsFrame = ingest.DemuxedPsFrame
-pub alias GbRtpPsIngestBridge = ingest.GbRtpPsIngestBridge
-pub alias GbSipDialogState = ingest.GbSipDialogState
-pub alias GbRegisteredDevice = ingest.GbRegisteredDevice
-pub alias GbSipSession = ingest.GbSipSession
-pub alias GbSipResponse = ingest.GbSipResponse
-pub alias Gb28181SipServer = ingest.Gb28181SipServer
-
-pub alias SplitAnnexBNalus = ingest.SplitAnnexBNalus
-pub alias DemuxMpegPs = ingest.DemuxMpegPs
-pub alias IngestMpegPsToStream = ingest.IngestMpegPsToStream
-pub alias BuildMpegPsVideoPack = ingest.BuildMpegPsVideoPack
-
-// --- iot ---
-pub alias MAX_REGISTERED_CAMERAS = iot.MAX_REGISTERED_CAMERAS
-pub alias MAX_ALARM_EVENTS = iot.MAX_ALARM_EVENTS
-pub alias MAX_MQTT_TELEMETRY_BYTES = iot.MAX_MQTT_TELEMETRY_BYTES
-pub alias COHOST_STREAM_MEDIA = iot.COHOST_STREAM_MEDIA
-pub alias COHOST_STREAM_CONTROL = iot.COHOST_STREAM_CONTROL
-pub alias MAX_TRACKED_DANMAKU_USERS = iot.MAX_TRACKED_DANMAKU_USERS
-pub alias MAX_DANMAKU_HISTORY = iot.MAX_DANMAKU_HISTORY
-pub alias MAX_DANMAKU_TEXT_BYTES = iot.MAX_DANMAKU_TEXT_BYTES
-
-pub alias RegisteredCamera = iot.RegisteredCamera
-pub alias AlarmEvent = iot.AlarmEvent
-pub alias TelemetrySummary = iot.TelemetrySummary
-pub alias MqttLiteTelemetry = iot.MqttLiteTelemetry
-pub alias IotGateway = iot.IotGateway
-pub alias CoHostFecLink = iot.CoHostFecLink
-pub alias DanmakuMsg = iot.DanmakuMsg
-pub alias DanmakuHub = iot.DanmakuHub
-
-pub alias BuildModbusRtuHoldingResponse = iot.BuildModbusRtuHoldingResponse
-pub alias ParseMqttLitePublish = iot.ParseMqttLitePublish
-
-// --- webrtc ---
-pub alias WebRtcHubConfig = hub_webrtc.WebRtcHubConfig
-pub alias WebRtcHubStats = hub_webrtc.WebRtcHubStats
-pub alias WebRtcPacketOutcome = hub_webrtc.WebRtcPacketOutcome
-pub alias WebRtcHubAdapter = hub_webrtc.WebRtcHubAdapter
-
-// --- web ---
-pub alias GenerateStudioCspNonce = web.GenerateStudioCspNonce
-pub alias BuildStudioCspHeader = web.BuildStudioCspHeader
-pub alias StudioSecurityHeaders = web.StudioSecurityHeaders
-pub alias StudioSecurityHeadersWithNonce = web.StudioSecurityHeadersWithNonce
-pub alias SanitizeStudioSvg = web.SanitizeStudioSvg
-pub alias RenderStudioIconSvg = web.RenderStudioIconSvg
-pub alias RenderStreamTelemetryChartSvg = web.RenderStreamTelemetryChartSvg
-pub alias RenderIotTelemetryChartSvg = web.RenderIotTelemetryChartSvg
-pub alias RenderStudioDashboardHtmlWithNonce = web.RenderStudioDashboardHtmlWithNonce
-pub alias RenderStudioDashboardHtml = web.RenderStudioDashboardHtml
-pub alias RenderTelemetryJson = web.RenderTelemetryJson
-pub alias RenderDanmakuJson = web.RenderDanmakuJson
+pub import media_hub.web {
+	GenerateStudioCspNonce
+	BuildStudioCspHeader
+	StudioSecurityHeaders
+	StudioSecurityHeadersWithNonce
+	SanitizeStudioSvg
+	RenderStudioIconSvg
+	RenderStreamTelemetryChartSvg
+	RenderIotTelemetryChartSvg
+	RenderStudioDashboardHtmlWithNonce
+	RenderStudioDashboardHtml
+	RenderTelemetryJson
+	RenderDanmakuJson
+}
